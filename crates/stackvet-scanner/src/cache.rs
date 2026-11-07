@@ -306,7 +306,7 @@ impl IncrementalCacheManager {
         };
 
         use std::io::Read;
-        let mut handle = std::io::Read::take(file, self.max_file_size + 1);
+        let mut handle = std::io::Read::take(file, self.max_file_size.saturating_add(1));
         let mut content = String::new();
         if let Err(e) = handle.read_to_string(&mut content) {
             return CacheValidationResult::Invalid(CacheInvalidationReason::CacheCorrupted(
@@ -828,6 +828,21 @@ mod tests {
             }
             other => panic!("Expected CacheOversized invalidation, got: {:?}", other),
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cache_u64_max_file_size_does_not_overflow() {
+        let dir = make_test_dir("u64_max_file_size");
+        let manager = IncrementalCacheManager::new(&dir).with_max_file_size(u64::MAX);
+
+        let data = ScanCacheData::new("conf1".to_string());
+        manager.save(&data).unwrap();
+
+        // Validating with max_file_size = u64::MAX must not panic on saturating_add
+        let val = manager.validate(&[], &[], &[], &[], "conf1");
+        assert!(matches!(val, CacheValidationResult::Valid { .. }));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -838,3 +838,46 @@ fn test_symlink_vulnerability_cache_handling() {
         assert_eq!(diags[0].rule_id.0, "SEC-001");
     }
 }
+
+#[test]
+fn test_corrupt_cache_with_refresh_failure_appends_both_errors() {
+    let dir = temp_test_dir("corrupt_cache_refresh_failure");
+    let ctx = create_dummy_python_context(&dir, &[("requests", "2.25.0")]);
+
+    let cache_path = dir.join("vulnerabilities.json");
+    fs::write(&cache_path, "{ invalid_json: true, unterminated...").unwrap();
+
+    let analyzer = SecurityAnalyzer::with_endpoint(false, false, cache_path, "http://127.0.0.1:9");
+    let (diags, summary) = analyzer
+        .scan_with_status(&ctx)
+        .expect("analyze must succeed without crashing");
+
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].rule_id.0, "SEC-001");
+    assert!(
+        diags[0].message.contains("corrupted or invalid"),
+        "Diagnostic message should describe cache invalidation: {}",
+        diags[0].message
+    );
+    assert!(
+        diags[0]
+            .message
+            .contains("The vulnerability advisory database (OSV.dev) is also unavailable"),
+        "Diagnostic message should describe OSV.dev refresh failure: {}",
+        diags[0].message
+    );
+
+    let sum = summary.expect("summary should be present");
+    assert_eq!(sum.status, stackvet_core::VulnerabilityCheckStatus::Failed);
+    assert_eq!(sum.message, diags[0].message);
+}
+
+#[test]
+fn test_vuln_cache_u64_max_file_size_does_not_overflow() {
+    let dir = temp_test_dir("u64_max_file_size");
+    let cache_path = dir.join("vulnerabilities.json");
+    fs::write(&cache_path, "{}").unwrap();
+
+    let mgr = VulnCacheManager::with_custom_path(cache_path).with_max_file_size(u64::MAX);
+    let _ = mgr.load_cache();
+}

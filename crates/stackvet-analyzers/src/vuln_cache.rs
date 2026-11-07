@@ -176,7 +176,7 @@ impl VulnCacheManager {
         })?;
 
         use std::io::Read;
-        let mut handle = std::io::Read::take(file, self.max_file_size + 1);
+        let mut handle = std::io::Read::take(file, self.max_file_size.saturating_add(1));
         let mut content = String::new();
         handle.read_to_string(&mut content).with_context(|| {
             format!(

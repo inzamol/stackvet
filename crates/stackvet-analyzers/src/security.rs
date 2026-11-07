@@ -241,10 +241,16 @@ impl SecurityAnalyzer {
             VulnCacheStatus::Missing => {
                 let primary_manifest = packages_to_audit[0].3.clone();
                 let msg = if let Some(ref err) = cache_load_err {
-                    format!(
+                    let mut msg = format!(
                         "Vulnerability checks skipped: local vulnerability cache at {:?} is corrupted or invalid: {err}",
                         mgr.cache_path()
-                    )
+                    );
+                    if let Some(ref refresh_err) = refresh_failure_err {
+                        msg.push_str(&format!(
+                            ". The vulnerability advisory database (OSV.dev) is also unavailable: {refresh_err}"
+                        ));
+                    }
+                    msg
                 } else if self.offline {
                     "Vulnerability checks skipped: offline mode is active and no local vulnerability cache was found at .stackvet/cache/vulnerabilities.json".to_string()
                 } else if let Some(ref err) = refresh_failure_err {
