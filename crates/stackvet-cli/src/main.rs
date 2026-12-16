@@ -249,6 +249,13 @@ pub enum Commands {
             help = "Verify fixes by re-running diagnostics and confirming resolution"
         )]
         verify: bool,
+
+        #[arg(
+            long = "rule",
+            help = "Only apply automated fixes matching the specified rule ID(s)",
+            action = clap::ArgAction::Append
+        )]
+        rule: Vec<String>,
     },
 
     #[command(
@@ -822,6 +829,7 @@ fn collect_diagnostics_incremental(
             // Update cache entries for reanalyzed files with their framework diagnostics
             for p in &reanalyze_files {
                 let rel = normalize_rel_path(root, p);
+                let diags = fresh_fw_by_file.remove(&rel).unwrap_or_default();
                 if let Ok(metadata) = fs::metadata(p) {
                     let file_size = metadata.len();
                     let mtime = metadata
@@ -831,7 +839,6 @@ fn collect_diagnostics_incremental(
                         .map(|d| d.as_nanos())
                         .unwrap_or(0);
                     let content_hash = hash_file_content(p).unwrap_or_default();
-                    let diags = fresh_fw_by_file.remove(&rel).unwrap_or_default();
 
                     cached_data.files.insert(
                         rel,
@@ -842,6 +849,8 @@ fn collect_diagnostics_incremental(
                             diagnostics: diags,
                         },
                     );
+                } else {
+                    cached_data.files.remove(&rel);
                 }
             }
 
@@ -923,6 +932,7 @@ fn collect_diagnostics_incremental(
 
             for p in &ctx.source_files {
                 let rel = normalize_rel_path(root, p);
+                let diags = fw_by_file.remove(&rel).unwrap_or_default();
                 if let Ok(metadata) = fs::metadata(p) {
                     let file_size = metadata.len();
                     let mtime = metadata
@@ -932,7 +942,6 @@ fn collect_diagnostics_incremental(
                         .map(|d| d.as_nanos())
                         .unwrap_or(0);
                     let content_hash = hash_file_content(p).unwrap_or_default();
-                    let diags = fw_by_file.remove(&rel).unwrap_or_default();
 
                     new_cache.files.insert(
                         rel,
@@ -2290,6 +2299,7 @@ async fn main() -> Result<()> {
             dry_run,
             rollback,
             verify,
+            rule,
             ..
         }) => {
             let engine = RemediationEngine::new();
@@ -2315,7 +2325,16 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
-            let fixable: Vec<_> = diagnostics.iter().filter_map(|d| d.fix.clone()).collect();
+            let fixable: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| {
+                    rule.is_empty()
+                        || rule
+                            .iter()
+                            .any(|r| r.eq_ignore_ascii_case(d.rule_id.0.as_str()))
+                })
+                .filter_map(|d| d.fix.clone())
+                .collect();
             if fixable.is_empty() {
                 println!(
                     "{}",
@@ -2452,7 +2471,7 @@ async fn main() -> Result<()> {
             );
 
             let current_diagnostics =
-                scan_and_collect_diagnostics(&root, &cli.ignore, cli.offline, &config)?;
+                scan_and_collect_diagnostics(&project_root, &cli.ignore, cli.offline, &config)?;
 
             if snapshot.pre_diagnostics.is_empty() {
                 println!(

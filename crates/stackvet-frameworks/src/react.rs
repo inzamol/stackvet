@@ -80,19 +80,42 @@ impl<'a> ReactAstVisitor<'a> {
         }
     }
 
+    fn property_key_is_key(key: &PropertyKey<'a>) -> bool {
+        match key {
+            PropertyKey::StaticIdentifier(id) => id.name.as_str() == "key",
+            PropertyKey::StringLiteral(s) => s.value.as_str() == "key",
+            _ => false,
+        }
+    }
+
+    fn spread_may_provide_key(expr: &Expression<'a>) -> bool {
+        match Self::unwrap_expr(expr) {
+            Expression::ObjectExpression(obj) => obj.properties.iter().any(|prop| match prop {
+                ObjectPropertyKind::ObjectProperty(p) => Self::property_key_is_key(&p.key),
+                ObjectPropertyKind::SpreadProperty(inner) => {
+                    Self::spread_may_provide_key(&inner.argument)
+                }
+            }),
+            _ => true,
+        }
+    }
+
     fn jsx_element_has_key(el: &JSXElement<'a>) -> bool {
         el.opening_element.attributes.iter().any(|attr| match attr {
             JSXAttributeItem::Attribute(a) => match &a.name {
                 JSXAttributeName::Identifier(id) => id.name.as_str() == "key",
                 _ => false,
             },
-            JSXAttributeItem::SpreadAttribute(_) => true,
+            JSXAttributeItem::SpreadAttribute(spread) => {
+                Self::spread_may_provide_key(&spread.argument)
+            }
         })
     }
 
     fn find_returned_jsx_missing_key(expr: &Expression<'a>) -> bool {
         match Self::unwrap_expr(expr) {
             Expression::JSXElement(el) => !Self::jsx_element_has_key(el),
+            Expression::JSXFragment(_) => true,
             Expression::ConditionalExpression(cond) => {
                 Self::find_returned_jsx_missing_key(&cond.consequent)
                     || Self::find_returned_jsx_missing_key(&cond.alternate)
@@ -102,25 +125,62 @@ impl<'a> ReactAstVisitor<'a> {
         }
     }
 
-    fn callback_body_has_jsx_missing_key(body: &FunctionBody<'a>) -> bool {
-        for stmt in &body.statements {
-            match stmt {
-                Statement::ExpressionStatement(es) => {
-                    if Self::find_returned_jsx_missing_key(&es.expression) {
-                        return true;
-                    }
-                }
-                Statement::ReturnStatement(ret) => {
-                    if let Some(arg) = &ret.argument {
-                        if Self::find_returned_jsx_missing_key(arg) {
-                            return true;
-                        }
-                    }
-                }
-                _ => {}
+    fn stmt_has_jsx_missing_key(stmt: &Statement<'a>, allow_expr_return: bool) -> bool {
+        match stmt {
+            Statement::ExpressionStatement(es) if allow_expr_return => {
+                Self::find_returned_jsx_missing_key(&es.expression)
             }
+            Statement::ReturnStatement(ret) => ret
+                .argument
+                .as_ref()
+                .is_some_and(Self::find_returned_jsx_missing_key),
+            Statement::BlockStatement(block) => block
+                .body
+                .iter()
+                .any(|s| Self::stmt_has_jsx_missing_key(s, false)),
+            Statement::IfStatement(if_stmt) => {
+                Self::stmt_has_jsx_missing_key(&if_stmt.consequent, false)
+                    || if_stmt
+                        .alternate
+                        .as_ref()
+                        .is_some_and(|alt| Self::stmt_has_jsx_missing_key(alt, false))
+            }
+            Statement::SwitchStatement(sw) => sw.cases.iter().any(|c| {
+                c.consequent
+                    .iter()
+                    .any(|s| Self::stmt_has_jsx_missing_key(s, false))
+            }),
+            Statement::ForStatement(f) => Self::stmt_has_jsx_missing_key(&f.body, false),
+            Statement::ForInStatement(f) => Self::stmt_has_jsx_missing_key(&f.body, false),
+            Statement::ForOfStatement(f) => Self::stmt_has_jsx_missing_key(&f.body, false),
+            Statement::WhileStatement(w) => Self::stmt_has_jsx_missing_key(&w.body, false),
+            Statement::DoWhileStatement(d) => Self::stmt_has_jsx_missing_key(&d.body, false),
+            Statement::LabeledStatement(l) => Self::stmt_has_jsx_missing_key(&l.body, false),
+            Statement::TryStatement(t) => {
+                t.block
+                    .body
+                    .iter()
+                    .any(|s| Self::stmt_has_jsx_missing_key(s, false))
+                    || t.handler.as_ref().is_some_and(|h| {
+                        h.body
+                            .body
+                            .iter()
+                            .any(|s| Self::stmt_has_jsx_missing_key(s, false))
+                    })
+                    || t.finalizer.as_ref().is_some_and(|fin| {
+                        fin.body
+                            .iter()
+                            .any(|s| Self::stmt_has_jsx_missing_key(s, false))
+                    })
+            }
+            _ => false,
         }
-        false
+    }
+
+    fn callback_body_has_jsx_missing_key(body: &FunctionBody<'a>, is_arrow_expr: bool) -> bool {
+        body.statements
+            .iter()
+            .any(|stmt| Self::stmt_has_jsx_missing_key(stmt, is_arrow_expr))
     }
 }
 
@@ -143,12 +203,31 @@ impl<'a> Visit<'a> for ReactAstVisitor<'a> {
         walk::walk_import_declaration(self, decl);
     }
 
+    fn visit_function_body(&mut self, body: &FunctionBody<'a>) {
+        // Reset conditional depth at function/component boundaries so unconditional hooks
+        // inside a nested component/function defined within a branch are not misflagged.
+        let prev_depth = self.conditional_depth;
+        self.conditional_depth = 0;
+        walk::walk_function_body(self, body);
+        self.conditional_depth = prev_depth;
+    }
+
     fn visit_static_member_expression(&mut self, expr: &StaticMemberExpression<'a>) {
-        // NXT-001: window.* or localStorage.* in Server Component
-        if let Expression::Identifier(obj) = &expr.object {
-            if matches!(obj.name.as_str(), "window" | "localStorage") {
-                self.emit_nxt001(expr.span);
+        // NXT-001: window.*, localStorage.*, globalThis.window, globalThis.localStorage
+        let is_browser_global = match &expr.object {
+            Expression::Identifier(obj) => {
+                matches!(obj.name.as_str(), "window" | "localStorage")
+                    || (obj.name.as_str() == "globalThis"
+                        && matches!(expr.property.name.as_str(), "window" | "localStorage"))
             }
+            Expression::StaticMemberExpression(inner) => {
+                matches!(&inner.object, Expression::Identifier(root) if root.name.as_str() == "globalThis")
+                    && matches!(inner.property.name.as_str(), "window" | "localStorage")
+            }
+            _ => false,
+        };
+        if is_browser_global {
+            self.emit_nxt001(expr.span);
         }
 
         // NXT-002: process.env.<VAR> in Client Component
@@ -228,12 +307,12 @@ impl<'a> Visit<'a> for ReactAstVisitor<'a> {
                 if let Some(first_arg) = expr.arguments.first() {
                     let missing_key = match first_arg.as_expression() {
                         Some(Expression::ArrowFunctionExpression(arrow)) => {
-                            Self::callback_body_has_jsx_missing_key(&arrow.body)
+                            Self::callback_body_has_jsx_missing_key(&arrow.body, arrow.expression)
                         }
                         Some(Expression::FunctionExpression(func)) => func
                             .body
                             .as_ref()
-                            .is_some_and(|b| Self::callback_body_has_jsx_missing_key(b)),
+                            .is_some_and(|b| Self::callback_body_has_jsx_missing_key(b, false)),
                         _ => false,
                     };
                     if missing_key {

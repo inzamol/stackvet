@@ -482,3 +482,45 @@ def run():
         check_json["diagnostics"]
     );
 }
+
+#[test]
+fn test_cli_fix_accepts_rule_filter_flag() {
+    let temp = TempTestDir::new("cli-fix-rule-filter");
+    let root = temp.path();
+
+    fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"rule-filter-app\"\nversion = \"0.1.0\"\ndependencies = [\"unused-pkg>=1.0.0\"]\n",
+    )
+    .unwrap();
+    fs::write(root.join("main.py"), "import requests\n").unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_stackvet");
+    let out = Command::new(exe)
+        .arg("--offline")
+        .arg("fix")
+        .arg(root)
+        .arg("--rule")
+        .arg("DEP-002")
+        .arg("--yes")
+        .output()
+        .expect("run stackvet fix --rule DEP-002");
+
+    assert!(
+        out.status.success(),
+        "stackvet fix --rule DEP-002 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let updated = fs::read_to_string(root.join("pyproject.toml")).unwrap();
+    assert!(
+        updated.contains("requests"),
+        "DEP-002 fix should add requests: {}",
+        updated
+    );
+    assert!(
+        updated.contains("unused-pkg"),
+        "DEP-003 unused-pkg must remain untouched when filtering by --rule DEP-002: {}",
+        updated
+    );
+}

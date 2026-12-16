@@ -235,8 +235,17 @@ pub fn extract_package_name(specifier: &str) -> Option<String> {
     }
 }
 
+/// Strips line comments, block comments, and trailing commas from JSONC, failing on unterminated block comments.
+pub fn strip_json_comments_checked(content: &str) -> Result<String> {
+    strip_json_comments_inner(content).map_err(|msg| anyhow::anyhow!(msg))
+}
+
 /// Strips line comments, block comments, and trailing commas from JSONC (tsconfig.json / jsconfig.json)
 pub fn strip_json_comments(content: &str) -> String {
+    strip_json_comments_inner(content).unwrap_or_default()
+}
+
+fn strip_json_comments_inner(content: &str) -> std::result::Result<String, &'static str> {
     let mut out = String::with_capacity(content.len());
     let mut chars = content.chars().peekable();
     let mut in_string = false;
@@ -265,11 +274,16 @@ pub fn strip_json_comments(content: &str) -> String {
             }
         } else if c == '/' && chars.peek() == Some(&'*') {
             chars.next();
+            let mut closed = false;
             while let Some(nc) = chars.next() {
                 if nc == '*' && chars.peek() == Some(&'/') {
                     chars.next();
+                    closed = true;
                     break;
                 }
+            }
+            if !closed {
+                return Err("Unterminated block comment '/*' in JSONC");
             }
         } else {
             out.push(c);
@@ -315,7 +329,7 @@ pub fn strip_json_comments(content: &str) -> String {
         i += 1;
     }
 
-    result
+    Ok(result)
 }
 
 /// Parses compilerOptions.paths and compilerOptions.baseUrl from tsconfig.json or jsconfig.json
@@ -853,28 +867,50 @@ pub fn detect_node_project_with_diagnostics(
             None
         } else {
             match fs::read_to_string(&pkg_json) {
-                Ok(content) => {
-                    let clean = strip_json_comments(&content);
-                    match serde_json::from_str::<serde_json::Value>(&clean) {
+                Ok(content) => match strip_json_comments_checked(&content) {
+                    Ok(clean) => match serde_json::from_str::<serde_json::Value>(&clean) {
                         Ok(val) => {
                             pkg_val = Some(val);
                             match parse_package_json(&clean, &pkg_json) {
                                 Ok(inf) => Some(inf),
                                 Err(e) => {
                                     diags.push(
-                                    Diagnostic::builder("DISC-004", Severity::Error, LanguageTarget::Node)
-                                        .message(format!("Invalid configuration in 'package.json': {}", e))
+                                        Diagnostic::builder(
+                                            "DISC-004",
+                                            Severity::Error,
+                                            LanguageTarget::Node,
+                                        )
+                                        .message(format!(
+                                            "Invalid configuration in 'package.json': {}",
+                                            e
+                                        ))
                                         .location(DiagnosticLocation::new(pkg_json.clone()))
                                         .explanation("The package.json manifest could not be parsed into project metadata.")
                                         .remediation("Verify the dependencies and structure of package.json.")
                                         .build(),
-                                );
+                                    );
                                     None
                                 }
                             }
                         }
                         Err(e) => {
                             diags.push(
+                                Diagnostic::builder(
+                                    "DISC-004",
+                                    Severity::Error,
+                                    LanguageTarget::Node,
+                                )
+                                .message(format!("Malformed manifest 'package.json': {}", e))
+                                .location(DiagnosticLocation::new(pkg_json.clone()))
+                                .explanation("The package.json manifest contains invalid JSON syntax or corrupted structure.")
+                                .remediation("Validate and correct JSON syntax in package.json.")
+                                .build(),
+                            );
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        diags.push(
                             Diagnostic::builder("DISC-004", Severity::Error, LanguageTarget::Node)
                                 .message(format!("Malformed manifest 'package.json': {}", e))
                                 .location(DiagnosticLocation::new(pkg_json.clone()))
@@ -882,10 +918,9 @@ pub fn detect_node_project_with_diagnostics(
                                 .remediation("Validate and correct JSON syntax in package.json.")
                                 .build(),
                         );
-                            None
-                        }
+                        None
                     }
-                }
+                },
                 Err(e) => {
                     diags.push(
                     Diagnostic::builder("DISC-001", Severity::Warning, LanguageTarget::Node)
@@ -1405,6 +1440,20 @@ async function load() {
         assert!(diags.is_empty(), "Unexpected diagnostics: {:?}", diags);
         let info = info_opt.expect("JSONC package.json must parse cleanly");
         assert!(info.dependencies.contains_key("zod"));
+
+        // Unterminated block comment must be rejected with DISC-004
+        fs::write(
+            temp_dir.join("package.json"),
+            r#"{"dependencies":{"zod":"^3.22.0"}} /* unfinished"#,
+        )
+        .unwrap();
+        let (bad_info, bad_diags) = detect_node_project_with_diagnostics(&temp_dir);
+        assert!(bad_info.is_none());
+        assert!(
+            bad_diags.iter().any(|d| d.rule_id.0 == "DISC-004"),
+            "Unterminated block comment must trigger DISC-004: {:?}",
+            bad_diags
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

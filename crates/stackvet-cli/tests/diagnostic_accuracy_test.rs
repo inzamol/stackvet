@@ -746,3 +746,139 @@ export function BadHook({ cond }: { cond: boolean }) {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_python_local_module_does_not_suppress_distinct_missing_pep503_sibling() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "stackvet_pep503_sibling_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    std::fs::write(
+        temp_dir.join("pyproject.toml"),
+        "[project]\nname = \"sibling-app\"\nversion = \"0.1.0\"\ndependencies = []\n",
+    )
+    .unwrap();
+    // Only my__utils.py exists locally; my_utils does NOT exist
+    std::fs::write(temp_dir.join("my__utils.py"), "VALUE = 1\n").unwrap();
+    std::fs::write(
+        temp_dir.join("main.py"),
+        "import my__utils\nimport my_utils\n",
+    )
+    .unwrap();
+
+    let scanner = ProjectScanner::new(&temp_dir).with_parents(false);
+    let mut ctx = scanner.build_context().expect("Failed to build context");
+    ctx.python = detect_python_project(&temp_dir);
+
+    let diags = run_all_analyzers(&ctx, true).expect("Failed to run analyzers");
+    let dep002: Vec<_> = diags.iter().filter(|d| d.rule_id.0 == "DEP-002").collect();
+    assert_eq!(
+        dep002.len(),
+        1,
+        "Missing `my_utils` must still emit DEP-002 even when `my__utils.py` exists locally: {:?}",
+        dep002
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_react_ast_edge_cases_globalthis_nested_fn_spreads_fragments_and_branches() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "stackvet_react_edge_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let app_dir = temp_dir.join("app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+
+    // 1. globalThis.window in App Router Server Component -> NXT-001
+    std::fs::write(
+        app_dir.join("GlobalPage.tsx"),
+        "export default function Page() {\n  return <div>{globalThis.window.location.href}</div>;\n}\n",
+    )
+    .unwrap();
+
+    // 2. Unconditional hook inside a nested component defined inside an `if` branch -> NO RCT-002
+    std::fs::write(
+        app_dir.join("NestedComponent.tsx"),
+        r#""use client";
+import React, { useState } from 'react';
+export function Outer({ enabled }: { enabled: boolean }) {
+  if (enabled) {
+    function Child() {
+      const [x] = useState(0);
+      return <div>{x}</div>;
+    }
+    return <Child />;
+  }
+  return null;
+}
+"#,
+    )
+    .unwrap();
+
+    // 3. Keyless spread, shorthand fragment, and conditional return inside .map() -> RCT-004 x3
+    std::fs::write(
+        app_dir.join("MapCases.tsx"),
+        r#""use client";
+import React from 'react';
+export function Maps({ items }: { items: { active: boolean; name: string }[] }) {
+  const a = items.map(item => <span {...{}}>{item.name}</span>);
+  const b = items.map(item => <><span>{item.name}</span></>);
+  const c = items.map(item => {
+    if (item.active) {
+      return <span>{item.name}</span>;
+    }
+    return null;
+  });
+  return <div>{a}{b}{c}</div>;
+}
+"#,
+    )
+    .unwrap();
+
+    let scanner = ProjectScanner::new(&temp_dir).with_parents(false);
+    let ctx = scanner.build_context().expect("Failed to build context");
+    let diags = run_all_framework_analyzers(&ctx).expect("Failed to run framework analyzers");
+
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.location.file_path.ends_with("GlobalPage.tsx") && d.rule_id.0 == "NXT-001"),
+        "Expected NXT-001 for globalThis.window: {:?}",
+        diags
+    );
+
+    let nested_rct002: Vec<_> = diags
+        .iter()
+        .filter(|d| {
+            d.location.file_path.ends_with("NestedComponent.tsx") && d.rule_id.0 == "RCT-002"
+        })
+        .collect();
+    assert!(
+        nested_rct002.is_empty(),
+        "Hook inside nested function body must not inherit outer conditional_depth: {:?}",
+        nested_rct002
+    );
+
+    let map_rct004: Vec<_> = diags
+        .iter()
+        .filter(|d| d.location.file_path.ends_with("MapCases.tsx") && d.rule_id.0 == "RCT-004")
+        .collect();
+    assert_eq!(
+        map_rct004.len(),
+        3,
+        "Expected 3 RCT-004 findings (keyless spread, fragment, nested return): {:?}",
+        map_rct004
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

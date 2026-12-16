@@ -8,7 +8,7 @@ use stackvet_python::{
     check_pep_constraints_compatibility, normalize_package_name, parse_python_imports,
     parse_python_string_literals, pep_version_satisfies, ConstraintCompatibility,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -82,7 +82,7 @@ impl Analyzer for PythonDependencyAnalyzer {
 
         // 1. Scan all imports in python files
         let mut imported_packages: BTreeMap<String, PackageOccurrences> = BTreeMap::new();
-        let mut raw_import_roots: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut local_imported_norm_names: HashSet<String> = HashSet::new();
         let mut all_string_literals: HashSet<String> = HashSet::new();
 
         for file in &py_files {
@@ -97,10 +97,13 @@ impl Analyzer for PythonDependencyAnalyzer {
                         continue;
                     }
                     let norm = normalize_package_name(root_pkg);
-                    raw_import_roots
-                        .entry(norm.clone())
-                        .or_default()
-                        .insert(root_pkg.to_string());
+                    // Exclude imports that resolve locally by their raw module name before grouping
+                    // into normalized buckets, so one local module does not suppress a distinct
+                    // missing dependency sharing the same PEP 503 normalized key.
+                    if Self::is_local_module_or_package(ctx, root_pkg) {
+                        local_imported_norm_names.insert(norm);
+                        continue;
+                    }
                     let effective_span = imp.span.map(|s| {
                         if imp.statement_line < s.start_line {
                             stackvet_core::TextSpan::new(
@@ -133,14 +136,7 @@ impl Analyzer for PythonDependencyAnalyzer {
                 continue;
             }
 
-            // Check if matches a local module, package, or PEP 420 namespace package in the repository.
-            // Check un-normalized module names (preserving `_`) as well as normalized `pkg_name`.
-            let matches_local = Self::is_local_module_or_package(ctx, pkg_name)
-                || raw_import_roots.get(pkg_name).is_some_and(|raws| {
-                    raws.iter()
-                        .any(|raw| Self::is_local_module_or_package(ctx, raw))
-                });
-            if matches_local {
+            if Self::is_local_module_or_package(ctx, pkg_name) {
                 continue;
             }
 
@@ -283,6 +279,7 @@ impl Analyzer for PythonDependencyAnalyzer {
         for declared_pkg in declared_pkgs {
             let norm_declared = normalize_package_name(declared_pkg);
             let matches_import = imported_packages.contains_key(&norm_declared)
+                || local_imported_norm_names.contains(&norm_declared)
                 || stackvet_python::stdlib::KNOWN_IMPORT_TO_PYPI
                     .iter()
                     .any(|(imp, pypis)| {
@@ -290,7 +287,9 @@ impl Analyzer for PythonDependencyAnalyzer {
                         let pypi_matches = pypis
                             .iter()
                             .any(|p| normalize_package_name(p) == norm_declared);
-                        pypi_matches && imported_packages.contains_key(&imp_norm)
+                        pypi_matches
+                            && (imported_packages.contains_key(&imp_norm)
+                                || local_imported_norm_names.contains(&imp_norm))
                     });
 
             if matches_import {

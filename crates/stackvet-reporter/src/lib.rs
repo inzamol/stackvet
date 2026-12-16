@@ -1105,9 +1105,9 @@ pub fn relativize_sarif_uri(
                 .to_string_lossy()
                 .replace(r"\\?\", "")
                 .replace('\\', "/");
-            let norm_root = clean_root.trim_end_matches('/');
 
-            if p_clean.starts_with('/') == norm_root.starts_with('/') {
+            if p_clean.starts_with('/') == clean_root.starts_with('/') {
+                let norm_root = clean_root.trim_end_matches('/');
                 let p_comps: Vec<&str> = p_clean.split('/').filter(|s| !s.is_empty()).collect();
                 let root_comps: Vec<&str> =
                     norm_root.split('/').filter(|s| !s.is_empty()).collect();
