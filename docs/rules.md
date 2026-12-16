@@ -486,70 +486,65 @@
 - **Description:** Source code is copied before package dependencies are installed (`COPY . .` before `RUN pip install ...` or `RUN uv sync`), invalidating the build cache on every code change.
 - **Remediation:** Copy dependency manifests (e.g. `pyproject.toml`, `requirements.txt`, `uv.lock`) and install packages before copying the full project directory (`COPY . .`).
 
-### 8.2 DOC-002: Root User Container Execution
+### 8.2 DOC-002: Unpinned Base Image Tag
 - **Default Severity:** `WARNING`
-- **Description:** The Dockerfile configures an execution entrypoint (`CMD`/`ENTRYPOINT`) without specifying a non-root `USER`.
-- **Remediation:** Create and switch to a non-privileged user (e.g. `RUN useradd -m -u 1000 appuser && USER appuser`) before the container entrypoint.
-
-### 8.3 DOC-003: Unpinned Base Image Tag
-- **Default Severity:** `INFO`
 - **Description:** The base image uses `:latest` or an unpinned tag, which leads to non-reproducible and unpredictable builds.
-- **Remediation:** Pin the base image to a specific version or hash (e.g. `python:3.12-slim-bookworm`).
+- **Remediation:** Pin the base image to a specific version or digest (e.g. `python:3.12-slim`).
 
-### 8.4 DOC-004: Missing .dockerignore File
+### 8.3 DOC-003: Missing .dockerignore File
 - **Default Severity:** `WARNING`
-- **Description:** A Dockerfile exists in the project but no `.dockerignore` file is present, risking baking local virtualenvs, credentials, and temp files into the image.
-- **Remediation:** Create a `.dockerignore` file in the repository root excluding `.git`, `.venv`, `__pycache__`, and sensitive files.
+- **Description:** A Dockerfile exists in the project without a `.dockerignore` file, risking baking local virtualenvs, credentials, and temp files into the image.
+- **Remediation:** Create a `.dockerignore` file excluding `.git`, `.env`, `__pycache__`, `node_modules`, and virtual environments.
 
-### 8.5 DOC-005: Missing --no-cache-dir in pip install
-- **Default Severity:** `INFO`
-- **Description:** `pip install` inside Dockerfile runs without `--no-cache-dir`, which unnecessarily bloats the container layer with cached wheels.
-- **Remediation:** Add `--no-cache-dir` to pip install commands (e.g. `pip install --no-cache-dir -r requirements.txt`).
-
-### 8.6 DOC-006: Sensitive File Copied into Docker Image
+### 8.4 DOC-004: Root User Container Execution
 - **Default Severity:** `ERROR`
-- **Description:** The Dockerfile explicitly copies sensitive files (`.env`, private keys, or credentials) into the container image layer.
-- **Remediation:** Remove sensitive files from `COPY` instructions and use Docker BuildKit secrets (`--mount=type=secret`) or runtime environment variables instead.
+- **Description:** The final stage of the Dockerfile executes as root without specifying a non-root `USER` instruction.
+- **Remediation:** Create and switch to a non-privileged user (e.g. `USER appuser` or `USER 1001`).
 
-### 8.7 DOC-007: Missing HEALTHCHECK Instruction
-- **Default Severity:** `INFO`
-- **Description:** The Dockerfile configures a network service or entrypoint without defining a container `HEALTHCHECK`.
-- **Remediation:** Add a `HEALTHCHECK` instruction (e.g. `HEALTHCHECK --interval=30s CMD curl -f http://localhost:8000/health || exit 1`).
-
-### 8.8 DOC-008: Missing PYTHONUNBUFFERED Environment Variable
-- **Default Severity:** `INFO`
-- **Description:** Python buffers stdout/stderr by default, which delays or prevents real-time container log streaming.
-- **Remediation:** Add `ENV PYTHONUNBUFFERED=1` to your Dockerfile to ensure unbuffered real-time log output.
-
-### 8.9 DOC-009: Deprecated MAINTAINER Instruction Used
-- **Default Severity:** `INFO`
-- **Description:** The `MAINTAINER` instruction is deprecated in Dockerfile syntax in favor of metadata labels.
-- **Remediation:** Replace `MAINTAINER <author>` with `LABEL maintainer="<author>"`.
-
-### 8.10 DOC-010: Unnecessary sudo Usage in RUN Instruction
+### 8.5 DOC-005: Missing HEALTHCHECK Instruction
 - **Default Severity:** `WARNING`
-- **Description:** Commands in Docker `RUN` instructions execute with root privileges by default, making `sudo` redundant and error-prone.
-- **Remediation:** Remove `sudo` from `RUN` instructions during image build.
+- **Description:** A web application Dockerfile does not define a container `HEALTHCHECK` instruction.
+- **Remediation:** Add a `HEALTHCHECK` instruction (e.g. `HEALTHCHECK CMD curl -f http://localhost:8000/health || exit 1`).
 
-### 8.11 DOC-011: apt-get install Without Cleanup
+### 8.6 DOC-006: Hardcoded Secret in Dockerfile ARG or ENV
+- **Default Severity:** `CRITICAL`
+- **Description:** Sensitive credential names (`PASSWORD`, `SECRET`, `TOKEN`, `API_KEY`, `PRIVATE_KEY`) in `ARG`/`ENV` are embedded permanently in image layer metadata.
+- **Remediation:** Use Docker BuildKit secrets (`--mount=type=secret`) or runtime environment variables instead of `ARG`/`ENV`.
+
+### 8.7 DOC-007: apt-get install Without Cleanup
+- **Default Severity:** `WARNING`
+- **Description:** `apt-get install` inside Dockerfile does not remove `/var/lib/apt/lists/*` in the same `RUN` layer, bloating image size.
+- **Remediation:** Append `&& rm -rf /var/lib/apt/lists/*` to the `apt-get` `RUN` command.
+
+### 8.8 DOC-008: Missing --no-cache-dir in pip install
+- **Default Severity:** `WARNING`
+- **Description:** `pip install` inside Dockerfile runs without `--no-cache-dir` or `PIP_NO_CACHE_DIR`, inflating container layers with cached wheels.
+- **Remediation:** Add `--no-cache-dir` to `pip install` commands or set `ENV PIP_NO_CACHE_DIR=1`.
+
+### 8.9 DOC-009: Missing PYTHONUNBUFFERED=1 Environment Variable
 - **Default Severity:** `INFO`
-- **Description:** `apt-get install` inside Dockerfile leaves package lists and recommended dependencies in image layers, bloating image size.
-- **Remediation:** Use `apt-get install -y --no-install-recommends <pkgs> && rm -rf /var/lib/apt/lists/*` in the same `RUN` layer.
+- **Description:** Python buffers stdout/stderr by default, delaying container log streaming in `docker logs` and cloud aggregators.
+- **Remediation:** Add `ENV PYTHONUNBUFFERED=1` to your Dockerfile.
+
+### 8.10 DOC-010: Missing PYTHONDONTWRITEBYTECODE=1
+- **Default Severity:** `INFO`
+- **Description:** Python writes unnecessary `.pyc` bytecode files inside ephemeral container filesystem layers.
+- **Remediation:** Add `ENV PYTHONDONTWRITEBYTECODE=1` to your Dockerfile.
+
+### 8.11 DOC-011: Web Server Entrypoint Missing EXPOSE Instruction
+- **Default Severity:** `WARNING`
+- **Description:** A web server entrypoint is configured without declaring the listening port via `EXPOSE`.
+- **Remediation:** Add `EXPOSE <port>` (e.g. `EXPOSE 8000`) to document the container listening port.
 
 ### 8.12 DOC-012: ADD Instruction Used for Local File Copy
-- **Default Severity:** `INFO`
-- **Description:** The `ADD` instruction was used to copy local files where `COPY` is preferred for predictability and security.
+- **Default Severity:** `WARNING`
+- **Description:** The `ADD` instruction was used for local files where `COPY` is preferred for predictability and security.
 - **Remediation:** Replace `ADD` with `COPY` unless automatic tar archive extraction or remote URL fetching is explicitly intended.
 
-### 8.13 DOC-013: Missing PYTHONDONTWRITEBYTECODE
-- **Default Severity:** `INFO`
-- **Description:** Python creates `.pyc` bytecode cache files inside container layers that are usually unnecessary in ephemeral containers.
-- **Remediation:** Add `ENV PYTHONDONTWRITEBYTECODE=1` to prevent writing `.pyc` files to container filesystem layers.
-
-### 8.14 DOC-014: Web Server Entrypoint Missing EXPOSE
-- **Default Severity:** `INFO`
-- **Description:** The container starts a web server but does not declare the listening network port via `EXPOSE`.
-- **Remediation:** Add `EXPOSE <port>` (e.g. `EXPOSE 8000`) to document the port on which the container listens.
+### 8.13 DOC-013: Unnecessary sudo Installed or Executed in Container
+- **Default Severity:** `ERROR`
+- **Description:** Installing or running `sudo` in containers increases attack surface and privilege escalation risk.
+- **Remediation:** Remove `sudo` and configure permissions directly using the `USER` instruction.
 
 ---
 
@@ -629,58 +624,48 @@
 ## 12. Django Framework Rules (`DJG-xxx`)
 
 ### 12.1 DJG-001: Insecure Hardcoded DEBUG = True in Django Settings
-- **Default Severity:** `ERROR`
+- **Default Severity:** `WARNING`
 - **Description:** Django settings hardcodes `DEBUG = True` without environment variable fallback, risking sensitive traceback exposure.
 - **Remediation:** Load DEBUG dynamically from an environment variable: `DEBUG = os.getenv('DJANGO_DEBUG', 'False').lower() == 'true'`.
 
 ### 12.2 DJG-002: Hardcoded SECRET_KEY in Django Settings
-- **Default Severity:** `ERROR`
-- **Description:** Hardcoded SECRET_KEY literal detected in settings. Secrets must be loaded from environment variables or vault.
+- **Default Severity:** `CRITICAL`
+- **Description:** Hardcoded or default `django-insecure` SECRET_KEY literal detected in settings. Secrets must be loaded from environment variables.
 - **Remediation:** Load SECRET_KEY from environment: `SECRET_KEY = os.environ['DJANGO_SECRET_KEY']`.
 
 ### 12.3 DJG-003: Insecure Wildcard ALLOWED_HOSTS in Django Settings
-- **Default Severity:** `WARNING`
-- **Description:** `ALLOWED_HOSTS` contains wildcard `'*'` allowing Host header poisoning in production.
+- **Default Severity:** `ERROR`
+- **Description:** `ALLOWED_HOSTS` contains wildcard `'*'` in production settings allowing Host header poisoning.
 - **Remediation:** Explicitly define allowed domain names or load from environment.
 
-### 12.4 DJG-004: Potential N+1 Database Query in Loop
-- **Default Severity:** `WARNING`
-- **Description:** QuerySet execution inside loop causes N+1 query overhead.
-- **Remediation:** Prefetch related relations before looping: `queryset.prefetch_related('...')` or `select_related('...')`.
+### 12.4 DJG-004: Insecure Cookie Configuration in Django Settings
+- **Default Severity:** `ERROR`
+- **Description:** `SESSION_COOKIE_SECURE` or `CSRF_COOKIE_SECURE` is set to `False`, allowing cookies to be sent over plaintext HTTP.
+- **Remediation:** Set `SESSION_COOKIE_SECURE = True` and `CSRF_COOKIE_SECURE = True` in production settings.
 
-### 12.5 DJG-005: Django ForeignKey Missing Explicit on_delete
+### 12.5 DJG-006: @csrf_exempt Decorator Applied to Django View
 - **Default Severity:** `WARNING`
-- **Description:** `models.ForeignKey` declared without required `on_delete` argument.
-- **Remediation:** Specify explicit on_delete behavior: `models.CASCADE`, `models.PROTECT`, or `models.SET_NULL`.
-
-### 12.6 DJG-006: Missing CSRF Protection Middleware
-- **Default Severity:** `WARNING`
-- **Description:** `MIDDLEWARE` list is missing `'django.middleware.csrf.CsrfViewMiddleware'`.
-- **Remediation:** Add `'django.middleware.csrf.CsrfViewMiddleware'` to `MIDDLEWARE`.
+- **Description:** Exempting views from CSRF protection with `@csrf_exempt` allows unauthorized cross-origin state-changing requests.
+- **Remediation:** Validate CSRF tokens or enforce explicit token authentication headers instead of using `@csrf_exempt`.
 
 ---
 
 ## 13. Celery Framework Rules (`CEL-xxx`)
 
-### 13.1 CEL-001: Insecure Celery Pickle Serializer Enabled
-- **Default Severity:** `ERROR`
-- **Description:** Celery serializer setting uses `'pickle'`, allowing arbitrary code execution if brokers are compromised.
-- **Remediation:** Use secure serialization formats like `'json'` or `'msgpack'`.
-
-### 13.2 CEL-002: Missing Task Timeout Limits in Celery Task
+### 13.1 CEL-001: Synchronous Task Execution Using task.apply()
 - **Default Severity:** `WARNING`
-- **Description:** Celery task has no `time_limit` or `soft_time_limit` configured.
-- **Remediation:** Specify `time_limit` and `soft_time_limit` on task decorator: `@shared_task(time_limit=300, soft_time_limit=240)`.
+- **Description:** Calling `task.apply()` runs the Celery task synchronously in the local thread instead of dispatching it asynchronously to background workers.
+- **Remediation:** Use `task.delay(...)` or `task.apply_async(...)` for asynchronous worker execution.
 
-### 13.3 CEL-003: Unbounded Retry Policy on Celery Task
-- **Default Severity:** `WARNING`
-- **Description:** Celery task permits unlimited retries, risking broker congestion and infinite retry loops.
-- **Remediation:** Set explicit `max_retries` (e.g. `max_retries=3, default_retry_delay=60`).
+### 13.2 CEL-003: Celery Task Missing Automated Retry Configuration
+- **Default Severity:** `INFO`
+- **Description:** Celery task lacks explicit `autoretry_for` or `max_retries` configuration on the task decorator.
+- **Remediation:** Add `autoretry_for=(Exception,), retry_backoff=True` or explicit `max_retries` to the task decorator.
 
-### 13.4 CEL-004: Blocking time.sleep() in Asynchronous Celery Task
-- **Default Severity:** `WARNING`
-- **Description:** Async Celery task invokes `time.sleep()`, blocking the async event loop.
-- **Remediation:** Use `await asyncio.sleep()` instead of `time.sleep()`.
+### 13.3 CEL-004: Celery Task Missing time_limit or soft_time_limit Constraint
+- **Default Severity:** `INFO`
+- **Description:** Celery task has no `time_limit` or `soft_time_limit` configured, allowing runaway tasks to hold workers indefinitely.
+- **Remediation:** Specify `time_limit=300` or configure `CELERY_TASK_TIME_LIMIT` in settings.
 
 ---
 

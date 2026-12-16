@@ -223,16 +223,28 @@ impl ProjectScanner {
             return false;
         }
 
-        if self.use_default_exclusions {
-            for comp in path.components() {
-                let s = comp.as_os_str().to_string_lossy();
-                if DEFAULT_EXCLUSIONS.contains(&s.as_ref()) {
-                    return false;
+        let under_root = !path.has_root() || self.is_under_root(path);
+
+        if self.use_default_exclusions && under_root {
+            let rel_opt = if !path.has_root() {
+                Some(path.to_path_buf())
+            } else if let Ok(rel) = path.strip_prefix(&self.root) {
+                Some(rel.to_path_buf())
+            } else if let (Ok(cp), Ok(cr)) = (path.canonicalize(), self.root.canonicalize()) {
+                cp.strip_prefix(cr).ok().map(|p| p.to_path_buf())
+            } else {
+                None
+            };
+
+            if let Some(rel_path) = rel_opt {
+                for comp in rel_path.components() {
+                    let s = comp.as_os_str().to_string_lossy();
+                    if DEFAULT_EXCLUSIONS.contains(&s.as_ref()) {
+                        return false;
+                    }
                 }
             }
         }
-
-        let under_root = !path.has_root() || self.is_under_root(path);
 
         if under_root {
             // Check custom ignores first (highest priority)
@@ -242,21 +254,27 @@ impl ProjectScanner {
                 }
             }
 
-            // Check .stackvetignore files from nearest directory outward
+            // Check .stackvetignore files from nearest directory outward inside root
+            // (and continue into parent directories above root only when `self.parents` is true).
+            let canonical_root = (!self.parents)
+                .then(|| self.root.canonicalize().ok())
+                .flatten();
             let mut matchers = Vec::new();
-            if self.parents {
-                let mut cur = path.parent();
-                while let Some(parent) = cur {
-                    let sv_ignore = parent.join(".stackvetignore");
-                    if sv_ignore.is_file() {
-                        let (gi, _err) = ignore::gitignore::Gitignore::new(&sv_ignore);
-                        matchers.push(gi);
-                    }
-                    if parent == self.root {
-                        break;
-                    }
-                    cur = parent.parent();
+            let mut cur = path.parent();
+            while let Some(parent) = cur {
+                let sv_ignore = parent.join(".stackvetignore");
+                if sv_ignore.is_file() {
+                    let (gi, _err) = ignore::gitignore::Gitignore::new(&sv_ignore);
+                    matchers.push(gi);
                 }
+                let at_root = parent == self.root
+                    || canonical_root
+                        .as_ref()
+                        .is_some_and(|cr| parent.canonicalize().ok().as_ref() == Some(cr));
+                if at_root && !self.parents {
+                    break;
+                }
+                cur = parent.parent();
             }
             for gi in &matchers {
                 let matched = gi.matched_path_or_any_parents(path, false);
@@ -1068,5 +1086,32 @@ mod tests {
             .any(|d| d.rule_id.0 == "DISC-005" && d.message.contains("cancelled")));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_is_accepted_source_file_respects_root_relative_exclusions_and_stackvetignore() {
+        // Parent directory outside `self.root` named `build` must not cause false exclusion
+        let outer = make_temp_dir("ancestor_build_parent");
+        let root = outer.join("build").join("project");
+        let src = root.join("src");
+        let inner_build = root.join("build");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&inner_build).unwrap();
+
+        let valid_file = src.join("main.py");
+        let ignored_file = src.join("skip.py");
+        let excluded_file = inner_build.join("gen.py");
+        fs::write(&valid_file, "x = 1\n").unwrap();
+        fs::write(&ignored_file, "x = 2\n").unwrap();
+        fs::write(&excluded_file, "x = 3\n").unwrap();
+        fs::write(root.join(".stackvetignore"), "src/skip.py\n").unwrap();
+
+        // Even with parents = false, .stackvetignore inside `root` must apply
+        let scanner = ProjectScanner::new(&root).with_parents(false);
+        assert!(scanner.is_accepted_source_file(&valid_file));
+        assert!(!scanner.is_accepted_source_file(&ignored_file));
+        assert!(!scanner.is_accepted_source_file(&excluded_file));
+
+        let _ = fs::remove_dir_all(&outer);
     }
 }

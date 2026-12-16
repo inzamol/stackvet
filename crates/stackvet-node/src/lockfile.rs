@@ -877,37 +877,49 @@ pub fn npm_version_satisfies(constraint: &str, locked_version: &str) -> bool {
         }
     };
 
-    // Parse exact pin like "18.2.0"
-    if let Ok(exact) = Version::parse(c) {
-        return parsed_locked == exact;
-    }
-
-    // Normalize hyphen range: "1.0.0 - 2.0.0" -> ">=1.0.0, <=2.0.0"
-    let req_str = if c.contains(" - ") {
-        let parts: Vec<&str> = c.split(" - ").collect();
-        if parts.len() == 2 {
-            format!(">={}, <={}", parts[0].trim(), parts[1].trim())
-        } else {
-            c.to_string()
+    // Evaluate each `||` union branch independently
+    for branch in c.split("||") {
+        let b = branch.trim();
+        if b.is_empty() {
+            continue;
         }
-    } else {
-        // Normalize space-separated ranges: ">=1.0.0 <2.0.0" -> ">=1.0.0, <2.0.0"
-        c.split_whitespace().collect::<Vec<_>>().join(", ")
-    };
+        if b == "*" || b == "x" || b == "X" {
+            return true;
+        }
 
-    if let Ok(req) = VersionReq::parse(&req_str) {
-        return req.matches(&parsed_locked);
-    }
+        // Exact pin like "18.2.0" or "v18.2.0"
+        if let Ok(exact) = Version::parse(b.trim_start_matches(['v', 'V'])) {
+            if parsed_locked == exact {
+                return true;
+            }
+            continue;
+        }
 
-    // Fallback: check starts_with or simple prefix
-    let clean_c = c
-        .trim_start_matches('^')
-        .trim_start_matches('~')
-        .trim_start_matches('=')
-        .trim();
-    if let (Some(c_major), Some(l_major)) = (clean_c.split('.').next(), l.split('.').next()) {
-        if c.starts_with('^') {
-            return c_major == l_major;
+        // Normalize hyphen range: "1.0.0 - 2.0.0" -> ">=1.0.0, <=2.0.0"
+        let req_str = if let Some((low, high)) = b.split_once(" - ") {
+            format!(">={}, <={}", low.trim(), high.trim())
+        } else {
+            // Reattach standalone comparator tokens (e.g. ">= 1.0.0 < 2.0.0") before joining with ", "
+            let mut clauses: Vec<String> = Vec::new();
+            let mut tokens = b.split_whitespace();
+            while let Some(tok) = tokens.next() {
+                if matches!(tok, ">=" | "<=" | ">" | "<" | "=" | "^" | "~") {
+                    if let Some(next_tok) = tokens.next() {
+                        clauses.push(format!("{}{}", tok, next_tok));
+                    } else {
+                        clauses.push(tok.to_string());
+                    }
+                } else {
+                    clauses.push(tok.to_string());
+                }
+            }
+            clauses.join(", ")
+        };
+
+        if let Ok(req) = VersionReq::parse(&req_str) {
+            if req.matches(&parsed_locked) {
+                return true;
+            }
         }
     }
 
@@ -1105,6 +1117,14 @@ packages:
         assert!(npm_version_satisfies("workspace:*", "2.5.0"));
         assert!(npm_version_satisfies("workspace:^2.0.0", "2.1.0"));
         assert!(!npm_version_satisfies("workspace:^2.0.0", "1.9.0"));
+
+        // Logical OR union ranges
+        assert!(npm_version_satisfies("^16.0.0 || ^18.0.0", "16.14.0"));
+        assert!(npm_version_satisfies("^16.0.0 || ^18.0.0", "18.2.0"));
+        assert!(!npm_version_satisfies("^16.0.0 || ^18.0.0", "17.0.2"));
+        assert!(!npm_version_satisfies("^16.0.0 || ^18.0.0", "19.0.0"));
+        assert!(npm_version_satisfies(">=1.0.0 <1.5.0 || ^2.0.0", "2.3.1"));
+        assert!(!npm_version_satisfies("^1.5.0", "1.2.0"));
     }
 
     #[test]

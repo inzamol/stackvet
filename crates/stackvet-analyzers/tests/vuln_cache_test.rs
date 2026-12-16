@@ -881,3 +881,107 @@ fn test_vuln_cache_u64_max_file_size_does_not_overflow() {
     let mgr = VulnCacheManager::with_custom_path(cache_path).with_max_file_size(u64::MAX);
     let _ = mgr.load_cache();
 }
+
+#[test]
+fn test_vuln_cache_lookup_merges_aliases_and_wildcards() {
+    let dir = temp_test_dir("merge_lookup");
+    let cache_path = dir.join("vulnerabilities.json");
+    let mgr = VulnCacheManager::with_custom_path(cache_path);
+    let cache = VulnDatabaseCache {
+        schema_version: "1.0.0".to_string(),
+        source: "osv.dev".to_string(),
+        last_updated: 0,
+        ttl_seconds: 604800,
+        entries: vec![
+            VulnCacheEntry {
+                package: "Pydantic_Core".to_string(),
+                ecosystem: "PyPI".to_string(),
+                version: "2.10.0".to_string(),
+                vulnerabilities: vec![CachedVulnerability {
+                    id: "GHSA-1111".to_string(),
+                    summary: "First vuln".to_string(),
+                    severity: "HIGH".to_string(),
+                    fixed_in: Some("2.11.0".to_string()),
+                }],
+            },
+            VulnCacheEntry {
+                package: "pydantic-core".to_string(),
+                ecosystem: "PyPI".to_string(),
+                version: "*".to_string(),
+                vulnerabilities: vec![
+                    CachedVulnerability {
+                        id: "GHSA-1111".to_string(),
+                        summary: "Duplicate vuln".to_string(),
+                        severity: "HIGH".to_string(),
+                        fixed_in: Some("2.11.0".to_string()),
+                    },
+                    CachedVulnerability {
+                        id: "GHSA-2222".to_string(),
+                        summary: "Second vuln".to_string(),
+                        severity: "CRITICAL".to_string(),
+                        fixed_in: None,
+                    },
+                ],
+            },
+        ],
+    };
+
+    let found = mgr.lookup(&cache, "pydantic.core", "PyPI", "2.10.0");
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].id, "GHSA-1111");
+    assert_eq!(found[1].id, "GHSA-2222");
+}
+
+#[test]
+fn test_security_analyzer_skips_unpinned_ranges_without_lockfile_and_audits_exact_pins() {
+    let dir = temp_test_dir("unpinned_vs_pinned");
+    let manifest_file = dir.join("pyproject.toml");
+    fs::write(&manifest_file, "[project]\nname = \"dummy\"\n").unwrap();
+
+    let mut py_info = PythonProjectInfo {
+        manifest_file: manifest_file.clone(),
+        ..Default::default()
+    };
+    py_info
+        .direct_dependencies
+        .insert("requests".to_string(), ">=2.28.0".to_string());
+    py_info
+        .direct_dependencies
+        .insert("urllib3".to_string(), "==1.26.4".to_string());
+
+    let mut ctx = ProjectContext::new(dir.clone());
+    ctx.manifest_files.push(manifest_file);
+    ctx.python = Some(py_info);
+
+    let cache_path = dir.join("vulnerabilities.json");
+    let mgr = VulnCacheManager::with_custom_path(cache_path.clone());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cache = VulnDatabaseCache {
+        schema_version: "1.0.0".to_string(),
+        source: "osv.dev".to_string(),
+        last_updated: now,
+        ttl_seconds: 604800,
+        entries: vec![VulnCacheEntry {
+            package: "urllib3".to_string(),
+            ecosystem: "PyPI".to_string(),
+            version: "1.26.4".to_string(),
+            vulnerabilities: vec![CachedVulnerability {
+                id: "GHSA-urllib3".to_string(),
+                summary: "Urllib3 issue".to_string(),
+                severity: "HIGH".to_string(),
+                fixed_in: Some("1.26.5".to_string()),
+            }],
+        }],
+    };
+    mgr.save_cache(&cache).unwrap();
+
+    let analyzer = SecurityAnalyzer::with_cache_path(true, false, cache_path);
+    let (diags, summary) = analyzer.scan_with_status(&ctx).expect("scan succeeds");
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].rule_id.0, "DEP-006");
+    assert!(diags[0].message.contains("urllib3==1.26.4"));
+    assert_eq!(summary.unwrap().vulnerabilities_found, Some(1));
+}

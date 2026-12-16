@@ -753,16 +753,41 @@ fn paths_match_pr_file(diag_path: &Path, changed_path: &Path) -> bool {
 
 fn diagnostic_matches_changed_files(d: &Diagnostic, changed_files: &[ChangedFile]) -> bool {
     changed_files.iter().any(|cf| {
-        if !paths_match_pr_file(&d.location.file_path, &cf.path) {
-            return false;
+        if paths_match_pr_file(&d.location.file_path, &cf.path) {
+            if cf.changed_lines.is_empty() {
+                return true;
+            }
+            let span_matches = match &d.location.span {
+                Some(span) => (span.start_line..=span.end_line).any(|line| cf.touches_line(line)),
+                None => true,
+            };
+            if span_matches {
+                return true;
+            }
         }
-        if cf.changed_lines.is_empty() {
+
+        if d.related_locations.iter().any(|rl| {
+            paths_match_pr_file(&rl.file_path, &cf.path)
+                && (cf.changed_lines.is_empty()
+                    || match &rl.span {
+                        Some(span) => {
+                            (span.start_line..=span.end_line).any(|line| cf.touches_line(line))
+                        }
+                        None => true,
+                    })
+        }) {
             return true;
         }
-        match &d.location.span {
-            Some(span) => (span.start_line..=span.end_line).any(|line| cf.touches_line(line)),
-            None => true,
+
+        // Manifest/lockfile edits often trigger new diagnostics on unchanged source importers
+        // whose remediation points back to the changed manifest.
+        if let Some(fix) = &d.fix {
+            if paths_match_pr_file(&fix.file_path, &cf.path) {
+                return true;
+            }
         }
+
+        false
     })
 }
 
@@ -1018,5 +1043,35 @@ mod tests {
         assert!(!diff.changed_files[0].changed_lines.is_empty());
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_pr_analysis_includes_manifest_triggered_regression_on_unchanged_importer() {
+        let root = Path::new("/workspace");
+        let changed = vec![ChangedFile::new(
+            root.join("package.json"),
+            FileDiffKind::Modified,
+        )];
+
+        let new_diag = stackvet_core::Diagnostic::builder(
+            "NDEP-001",
+            Severity::Error,
+            stackvet_core::LanguageTarget::Node,
+        )
+        .message("Package 'lodash' is imported in source code but not declared in package.json")
+        .location(
+            stackvet_core::DiagnosticLocation::new(root.join("src/index.ts"))
+                .with_span(stackvet_core::TextSpan::single_line(3, 1, 20)),
+        )
+        .fix(stackvet_core::FixAction::new(
+            "Add lodash to package.json",
+            root.join("package.json"),
+            "lodash",
+        ))
+        .build();
+
+        let result = PrAnalysisResult::analyze(changed, &[new_diag], &[]);
+        assert_eq!(result.new_diagnostics.len(), 1);
+        assert_eq!(result.new_diagnostics[0].rule_id.0, "NDEP-001");
     }
 }

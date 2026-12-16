@@ -90,6 +90,8 @@ impl SecurityAnalyzer {
         let mut packages_to_audit: Vec<(String, String, String, PathBuf)> = Vec::new();
         let mut seen = BTreeSet::new();
 
+        let mut skipped_unpinned_count = 0usize;
+
         if let Some(py_info) = &ctx.python {
             let manifest_path = py_info.manifest_file.clone();
             // Locked packages take precedence for exact version checking
@@ -106,15 +108,19 @@ impl SecurityAnalyzer {
                     }
                 }
             } else {
-                for (pkg, ver) in &py_info.direct_dependencies {
-                    let norm_pkg = crate::vuln_cache::normalize_pkg_name(pkg, "PyPI");
-                    if seen.insert(("PyPI".to_string(), norm_pkg, ver.clone())) {
-                        packages_to_audit.push((
-                            pkg.clone(),
-                            "PyPI".to_string(),
-                            ver.clone(),
-                            manifest_path.clone(),
-                        ));
+                for (pkg, constraint) in &py_info.direct_dependencies {
+                    if let Some(pinned) = extract_pinned_version(constraint, "PyPI") {
+                        let norm_pkg = crate::vuln_cache::normalize_pkg_name(pkg, "PyPI");
+                        if seen.insert(("PyPI".to_string(), norm_pkg, pinned.clone())) {
+                            packages_to_audit.push((
+                                pkg.clone(),
+                                "PyPI".to_string(),
+                                pinned,
+                                manifest_path.clone(),
+                            ));
+                        }
+                    } else {
+                        skipped_unpinned_count += 1;
                     }
                 }
             }
@@ -134,20 +140,39 @@ impl SecurityAnalyzer {
                     }
                 }
             } else {
-                for (pkg, ver) in &node_info.dependencies {
-                    if seen.insert(("npm".to_string(), pkg.to_lowercase(), ver.clone())) {
-                        packages_to_audit.push((
-                            pkg.clone(),
-                            "npm".to_string(),
-                            ver.clone(),
-                            manifest_path.clone(),
-                        ));
+                for (pkg, constraint) in &node_info.dependencies {
+                    if let Some(pinned) = extract_pinned_version(constraint, "npm") {
+                        if seen.insert(("npm".to_string(), pkg.to_lowercase(), pinned.clone())) {
+                            packages_to_audit.push((
+                                pkg.clone(),
+                                "npm".to_string(),
+                                pinned,
+                                manifest_path.clone(),
+                            ));
+                        }
+                    } else {
+                        skipped_unpinned_count += 1;
                     }
                 }
             }
         }
 
         if packages_to_audit.is_empty() {
+            if skipped_unpinned_count > 0 {
+                return Ok((
+                    diagnostics,
+                    Some(VulnerabilityCheckSummary {
+                        status: VulnerabilityCheckStatus::Skipped,
+                        message: format!(
+                            "Vulnerability check skipped: {} dependency(ies) use unpinned version ranges without a lockfile",
+                            skipped_unpinned_count
+                        ),
+                        advisory_database: None,
+                        cache_status: None,
+                        vulnerabilities_found: None,
+                    }),
+                ));
+            }
             return Ok((
                 diagnostics,
                 Some(VulnerabilityCheckSummary {
@@ -431,48 +456,102 @@ impl SecurityAnalyzer {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         for (pkg, eco, ver, manifest) in packages {
-            if let Some(vulns) = mgr.lookup(cache, pkg, eco, ver) {
-                for v in vulns {
-                    let sev = match v.severity.to_ascii_uppercase().as_str() {
-                        "CRITICAL" => Severity::Critical,
-                        "HIGH" | "ERROR" => Severity::Error,
-                        "MEDIUM" | "MODERATE" | "WARNING" | "WARN" => Severity::Warning,
-                        _ => Severity::Warning,
-                    };
+            let vulns = mgr.lookup(cache, pkg, eco, ver);
+            for v in vulns {
+                let sev = match v.severity.to_ascii_uppercase().as_str() {
+                    "CRITICAL" => Severity::Critical,
+                    "HIGH" | "ERROR" => Severity::Error,
+                    "MEDIUM" | "MODERATE" | "WARNING" | "WARN" => Severity::Warning,
+                    _ => Severity::Warning,
+                };
 
-                    let remediation_text = if let Some(ref fixed) = v.fixed_in {
-                        format!("Upgrade '{}' to version {} or newer.", pkg, fixed)
-                    } else {
-                        format!(
+                let remediation_text = if let Some(ref fixed) = v.fixed_in {
+                    format!("Upgrade '{}' to version {} or newer.", pkg, fixed)
+                } else {
+                    format!(
                             "Check for vendor security advisories and apply available patches for '{}'.",
                             pkg
                         )
-                    };
+                };
 
-                    let lang = if eco.eq_ignore_ascii_case("pypi") {
-                        LanguageTarget::Python
-                    } else {
-                        LanguageTarget::Node
-                    };
+                let lang = if eco.eq_ignore_ascii_case("pypi") {
+                    LanguageTarget::Python
+                } else {
+                    LanguageTarget::Node
+                };
 
-                    diagnostics.push(
-                        Diagnostic::builder("DEP-006", sev, lang)
-                            .message(format!(
-                                "Vulnerable dependency '{}=={}' ({}) - {}",
-                                pkg, ver, v.id, v.summary
-                            ))
-                            .file(manifest)
-                            .explanation(format!(
-                                "Known vulnerability {} affects {} version {}. Advisory summary: {}",
-                                v.id, pkg, ver, v.summary
-                            ))
-                            .remediation(remediation_text)
-                            .confidence(Confidence::High)
-                            .build(),
-                    );
-                }
+                diagnostics.push(
+                    Diagnostic::builder("DEP-006", sev, lang)
+                        .message(format!(
+                            "Vulnerable dependency '{}=={}' ({}) - {}",
+                            pkg, ver, v.id, v.summary
+                        ))
+                        .file(manifest)
+                        .explanation(format!(
+                            "Known vulnerability {} affects {} version {}. Advisory summary: {}",
+                            v.id, pkg, ver, v.summary
+                        ))
+                        .remediation(remediation_text)
+                        .confidence(Confidence::High)
+                        .build(),
+                );
             }
         }
+    }
+}
+
+/// Extracts an exact pinned version suitable for an OSV `/v1/query` payload when no lockfile exists.
+/// Returns `None` for unpinned ranges, wildcards, URLs, or multi-clause specifiers.
+fn extract_pinned_version(constraint: &str, ecosystem: &str) -> Option<String> {
+    let trimmed = constraint.trim();
+    if trimmed.is_empty() || trimmed == "*" || trimmed.eq_ignore_ascii_case("latest") {
+        return None;
+    }
+
+    if ecosystem.eq_ignore_ascii_case("pypi") {
+        let base = trimmed.split(';').next().unwrap_or(trimmed).trim();
+        if base.contains(',') || base.contains('*') || base.starts_with('@') {
+            return None;
+        }
+        let ver = if let Some(v) = base.strip_prefix("===") {
+            v.trim()
+        } else if let Some(v) = base.strip_prefix("==") {
+            v.trim()
+        } else if base.starts_with(['>', '<', '~', '!', '^']) {
+            return None;
+        } else {
+            base
+        };
+        if ver.is_empty()
+            || !ver.chars().next().is_some_and(|c| c.is_ascii_digit())
+            || ver.contains(char::is_whitespace)
+        {
+            return None;
+        }
+        return Some(ver.to_string());
+    }
+
+    // npm / Node exact pin check
+    if trimmed.contains("||")
+        || trimmed.contains(" - ")
+        || trimmed.contains('*')
+        || trimmed.contains('x')
+        || trimmed.contains('X')
+        || trimmed.contains(char::is_whitespace)
+        || trimmed.starts_with(['^', '~', '>', '<', '!'])
+        || trimmed.contains(':')
+    {
+        return None;
+    }
+    let candidate = trimmed
+        .strip_prefix('=')
+        .unwrap_or(trimmed)
+        .trim()
+        .trim_start_matches(['v', 'V']);
+    if semver::Version::parse(candidate).is_ok() {
+        Some(candidate.to_string())
+    } else {
+        None
     }
 }
 

@@ -464,7 +464,7 @@ stackvet architecture graph --strict
 ```
 
 ### 10.4 `stackvet docker`
-Audits Dockerfiles and docker-compose configurations for security best practices, root user risks, unpinned base images, sensitive file leaks, and cache optimization (`DOC-001` - `DOC-014`).
+Audits Dockerfiles and docker-compose configurations for security best practices, root user risks, unpinned base images, sensitive file leaks, and cache optimization (`DOC-001` - `DOC-013`).
 
 ```bash
 stackvet docker [PATH]

@@ -110,8 +110,221 @@ pub fn parse_pipfile_lock(content: &str) -> LockfileData {
     data
 }
 
-/// Compares two version strings numerically dot-by-dot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pep440Version {
+    epoch: u64,
+    release: Vec<u64>,
+    // 0 = dev, 1 = alpha, 2 = beta, 3 = rc/c, 4 = final, 5 = post
+    phase: u8,
+    phase_num: u64,
+    dev_num: Option<u64>,
+    local: Option<String>,
+}
+
+impl Pep440Version {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Preserve normalized PEP 440 local version label (+...) for explicit local-version pins
+        let (main, local) = match trimmed.split_once('+') {
+            Some((m, l)) => {
+                let norm_local = l.trim().to_ascii_lowercase().replace(['-', '_'], ".");
+                (m.trim(), (!norm_local.is_empty()).then_some(norm_local))
+            }
+            None => (trimmed, None),
+        };
+        let (epoch, rest) = if let Some((ep, after)) = main.split_once('!') {
+            (ep.trim().parse::<u64>().ok()?, after.trim())
+        } else {
+            (0, main)
+        };
+
+        let norm = rest.to_ascii_lowercase().replace(['-', '_'], ".");
+        let parts: Vec<&str> = norm.split('.').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return None;
+        }
+
+        let mut release = Vec::new();
+        let mut phase: u8 = 4;
+        let mut phase_num: u64 = 0;
+        let mut dev_num: Option<u64> = None;
+        let mut in_release = true;
+        let mut pending_tag: Option<&str> = None;
+
+        let apply_tag = |tag: &str,
+                         num: u64,
+                         phase: &mut u8,
+                         phase_num: &mut u64,
+                         dev_num: &mut Option<u64>| {
+            match tag {
+                "dev" => {
+                    if *phase == 4 {
+                        *phase = 0;
+                        *phase_num = num;
+                    } else {
+                        *dev_num = Some(num);
+                    }
+                }
+                "a" | "alpha" => {
+                    *phase = 1;
+                    *phase_num = num;
+                }
+                "b" | "beta" => {
+                    *phase = 2;
+                    *phase_num = num;
+                }
+                "c" | "rc" | "pre" | "preview" => {
+                    *phase = 3;
+                    *phase_num = num;
+                }
+                "post" | "r" | "rev" => {
+                    *phase = 5;
+                    *phase_num = num;
+                }
+                _ => {}
+            }
+        };
+
+        for part in parts {
+            if let Some(tag) = pending_tag.take() {
+                if let Ok(n) = part.parse::<u64>() {
+                    apply_tag(tag, n, &mut phase, &mut phase_num, &mut dev_num);
+                    continue;
+                } else {
+                    apply_tag(tag, 0, &mut phase, &mut phase_num, &mut dev_num);
+                }
+            }
+
+            if in_release {
+                if let Ok(n) = part.parse::<u64>() {
+                    release.push(n);
+                    continue;
+                }
+                in_release = false;
+                if let Some(alpha_idx) = part.find(|c: char| !c.is_ascii_digit()) {
+                    if alpha_idx > 0 {
+                        if let Ok(n) = part[..alpha_idx].parse::<u64>() {
+                            release.push(n);
+                        }
+                    }
+                    let suffix = &part[alpha_idx..];
+                    if let Some(digit_idx) = suffix.find(|c: char| c.is_ascii_digit()) {
+                        let tag = &suffix[..digit_idx];
+                        let n = suffix[digit_idx..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect::<String>()
+                            .parse::<u64>()
+                            .unwrap_or(0);
+                        apply_tag(tag, n, &mut phase, &mut phase_num, &mut dev_num);
+                    } else {
+                        pending_tag = Some(suffix);
+                    }
+                    continue;
+                }
+            }
+
+            if let Some(digit_idx) = part.find(|c: char| c.is_ascii_digit()) {
+                let tag = &part[..digit_idx];
+                let n = part[digit_idx..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                if tag.is_empty() {
+                    phase_num = n;
+                } else {
+                    apply_tag(tag, n, &mut phase, &mut phase_num, &mut dev_num);
+                }
+            } else {
+                pending_tag = Some(part);
+            }
+        }
+
+        if let Some(tag) = pending_tag.take() {
+            apply_tag(tag, 0, &mut phase, &mut phase_num, &mut dev_num);
+        }
+
+        if release.is_empty() {
+            return None;
+        }
+
+        Some(Self {
+            epoch,
+            release,
+            phase,
+            phase_num,
+            dev_num,
+            local,
+        })
+    }
+
+    fn release_eq(&self, other: &Self) -> bool {
+        if self.epoch != other.epoch {
+            return false;
+        }
+        let max_len = self.release.len().max(other.release.len());
+        (0..max_len).all(|i| {
+            self.release.get(i).copied().unwrap_or(0) == other.release.get(i).copied().unwrap_or(0)
+        })
+    }
+
+    fn matches_prefix(&self, prefix: &Self) -> bool {
+        if self.epoch != prefix.epoch {
+            return false;
+        }
+        prefix
+            .release
+            .iter()
+            .enumerate()
+            .all(|(i, &p)| self.release.get(i).copied().unwrap_or(0) == p)
+    }
+}
+
+impl Ord for Pep440Version {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.epoch != other.epoch {
+            return self.epoch.cmp(&other.epoch);
+        }
+        let max_len = self.release.len().max(other.release.len());
+        for i in 0..max_len {
+            let ai = self.release.get(i).copied().unwrap_or(0);
+            let bi = other.release.get(i).copied().unwrap_or(0);
+            if ai != bi {
+                return ai.cmp(&bi);
+            }
+        }
+        if self.phase != other.phase {
+            return self.phase.cmp(&other.phase);
+        }
+        if self.phase_num != other.phase_num {
+            return self.phase_num.cmp(&other.phase_num);
+        }
+        match (self.dev_num, other.dev_num) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    }
+}
+
+impl PartialOrd for Pep440Version {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Compares two version strings using PEP 440 ordering (including pre/post/dev tags).
 pub fn compare_numeric_versions(a: &str, b: &str) -> Ordering {
+    if let (Some(va), Some(vb)) = (Pep440Version::parse(a), Pep440Version::parse(b)) {
+        return va.cmp(&vb);
+    }
+
     let a_clean = a.split(['-', '+']).next().unwrap_or(a);
     let b_clean = b.split(['-', '+']).next().unwrap_or(b);
 
@@ -154,9 +367,22 @@ pub fn pep_version_satisfies(req_str: &str, locked_version: &str) -> bool {
 
         if let Some(target) = spec.strip_prefix("==") {
             let target_trim = target.trim();
-            if target_trim.ends_with(".*") {
-                let prefix = target_trim.trim_end_matches(".*");
-                if !l.starts_with(prefix) {
+            if let Some(prefix) = target_trim.strip_suffix(".*") {
+                match (Pep440Version::parse(prefix), Pep440Version::parse(l)) {
+                    (Some(pv), Some(lv)) => {
+                        if !lv.matches_prefix(&pv) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            } else if let (Some(tv), Some(lv)) =
+                (Pep440Version::parse(target_trim), Pep440Version::parse(l))
+            {
+                if lv.cmp(&tv) != Ordering::Equal {
+                    return false;
+                }
+                if tv.local.is_some() && lv.local != tv.local {
                     return false;
                 }
             } else if target_trim != l
@@ -166,9 +392,20 @@ pub fn pep_version_satisfies(req_str: &str, locked_version: &str) -> bool {
             }
         } else if let Some(target) = spec.strip_prefix("!=") {
             let target_trim = target.trim();
-            if target_trim.ends_with(".*") {
-                let prefix = target_trim.trim_end_matches(".*");
-                if l.starts_with(prefix) {
+            if let Some(prefix) = target_trim.strip_suffix(".*") {
+                if let (Some(pv), Some(lv)) =
+                    (Pep440Version::parse(prefix), Pep440Version::parse(l))
+                {
+                    if lv.matches_prefix(&pv) {
+                        return false;
+                    }
+                }
+            } else if let (Some(tv), Some(lv)) =
+                (Pep440Version::parse(target_trim), Pep440Version::parse(l))
+            {
+                let ver_eq =
+                    lv.cmp(&tv) == Ordering::Equal && (tv.local.is_none() || lv.local == tv.local);
+                if ver_eq {
                     return false;
                 }
             } else if target_trim == l
@@ -181,14 +418,30 @@ pub fn pep_version_satisfies(req_str: &str, locked_version: &str) -> bool {
             if compare_numeric_versions(l, target_trim) == Ordering::Less {
                 return false;
             }
-            let t_parts: Vec<&str> = target_trim.split('.').collect();
-            let l_parts: Vec<&str> = l.split('.').collect();
-            if t_parts.len() >= 3 && l_parts.len() >= 2 {
-                if t_parts[0] != l_parts[0] || t_parts[1] != l_parts[1] {
+            if let (Some(tv), Some(lv)) =
+                (Pep440Version::parse(target_trim), Pep440Version::parse(l))
+            {
+                if tv.epoch != lv.epoch {
                     return false;
                 }
-            } else if t_parts.len() == 2 && !l_parts.is_empty() && t_parts[0] != l_parts[0] {
-                return false;
+                let prefix_len = tv.release.len().saturating_sub(1);
+                if prefix_len > 0 {
+                    for i in 0..prefix_len {
+                        if lv.release.get(i).copied().unwrap_or(0) != tv.release[i] {
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                let t_parts: Vec<&str> = target_trim.split('.').collect();
+                let l_parts: Vec<&str> = l.split('.').collect();
+                if t_parts.len() >= 3 && l_parts.len() >= 2 {
+                    if t_parts[0] != l_parts[0] || t_parts[1] != l_parts[1] {
+                        return false;
+                    }
+                } else if t_parts.len() == 2 && !l_parts.is_empty() && t_parts[0] != l_parts[0] {
+                    return false;
+                }
             }
         } else if let Some(target) = spec.strip_prefix(">=") {
             let target_trim = target.trim();
@@ -204,14 +457,30 @@ pub fn pep_version_satisfies(req_str: &str, locked_version: &str) -> bool {
             }
         } else if let Some(target) = spec.strip_prefix('>') {
             let target_trim = target.trim();
-            let ord = compare_numeric_versions(l, target_trim);
-            if ord != Ordering::Greater {
+            if let (Some(tv), Some(lv)) =
+                (Pep440Version::parse(target_trim), Pep440Version::parse(l))
+            {
+                // PEP 440: exclusive `>V` must NOT match post-releases of `V` unless `V` is already a post-release
+                if lv.cmp(&tv) != Ordering::Greater
+                    || (tv.phase == 4 && lv.phase == 5 && lv.release_eq(&tv))
+                {
+                    return false;
+                }
+            } else if compare_numeric_versions(l, target_trim) != Ordering::Greater {
                 return false;
             }
         } else if let Some(target) = spec.strip_prefix('<') {
             let target_trim = target.trim();
-            let ord = compare_numeric_versions(l, target_trim);
-            if ord != Ordering::Less {
+            if let (Some(tv), Some(lv)) =
+                (Pep440Version::parse(target_trim), Pep440Version::parse(l))
+            {
+                // PEP 440: exclusive `<V` must NOT match pre/dev-releases of `V` unless `V` itself is pre/dev
+                if lv.cmp(&tv) != Ordering::Less
+                    || (tv.phase == 4 && lv.phase < 4 && lv.release_eq(&tv))
+                {
+                    return false;
+                }
+            } else if compare_numeric_versions(l, target_trim) != Ordering::Less {
                 return false;
             }
         } else if spec.starts_with('^') || spec.starts_with('~') {
@@ -274,6 +543,28 @@ pub fn check_pep_constraints_compatibility(
     if non_wildcards.iter().all(|(_, c)| c == first_c) {
         return ConstraintCompatibility::Compatible {
             suggested_resolution: Some(first_c.clone()),
+        };
+    }
+
+    // PEP 508 direct URL references (`@ https://...`): differing URLs conflict, mixed URL/range cannot recommend a URL
+    let direct_urls: Vec<(&str, &str)> = non_wildcards
+        .iter()
+        .filter(|(_, c)| c.starts_with('@'))
+        .map(|(m, c)| (*m, c.as_str()))
+        .collect();
+    if !direct_urls.is_empty() {
+        let first_url = direct_urls[0].1;
+        if direct_urls.iter().any(|(_, u)| *u != first_url) {
+            return ConstraintCompatibility::Incompatible {
+                conflicting_members: non_wildcards
+                    .iter()
+                    .map(|(m, c)| ((*m).to_string(), c.clone()))
+                    .collect(),
+                reason: "Members declare conflicting direct URL package references.".to_string(),
+            };
+        }
+        return ConstraintCompatibility::Compatible {
+            suggested_resolution: None,
         };
     }
 
@@ -661,6 +952,46 @@ develop = true
 
         assert!(pep_version_satisfies("^1.2.0", "1.3.0"));
         assert!(!pep_version_satisfies("^1.2.0", "2.0.0"));
+
+        // Wildcard boundaries must not match 1.20.0 for ==1.2.*
+        assert!(pep_version_satisfies("==1.2.*", "1.2.0"));
+        assert!(pep_version_satisfies("==1.2.*", "1.2.9"));
+        assert!(pep_version_satisfies("==1.2.*", "1.2"));
+        assert!(!pep_version_satisfies("==1.2.*", "1.20.0"));
+        assert!(pep_version_satisfies("!=1.2.*", "1.20.0"));
+        assert!(!pep_version_satisfies("!=1.2.*", "1.2.5"));
+
+        // PEP 440 pre-release ordering (rc/a/b/dev/post)
+        assert_eq!(
+            compare_numeric_versions("1.2.3rc1", "1.2.3"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_numeric_versions("1.2.3rc1", "1.2.0"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_numeric_versions("1.2.3a1", "1.2.3b1"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_numeric_versions("1.2.3.dev1", "1.2.3a1"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_numeric_versions("1.2.3", "1.2.3.post1"),
+            Ordering::Less
+        );
+        // PEP 440 exclusive bounds exclude pre-releases of final upper bounds and post-releases of final lower bounds
+        assert!(!pep_version_satisfies(">=1.2.3rc1,<1.2.3", "1.2.3rc2"));
+        assert!(pep_version_satisfies(">=1.2.3rc1,<1.2.3rc3", "1.2.3rc2"));
+        assert!(!pep_version_satisfies(">=1.2.3,<2.0.0", "1.2.3rc1"));
+        assert!(!pep_version_satisfies(">1.0.0", "1.0.0.post1"));
+        // PEP 440 local labels
+        assert!(pep_version_satisfies("==1.0.0+cpu", "1.0.0+cpu"));
+        assert!(!pep_version_satisfies("==1.0.0+cpu", "1.0.0+gpu"));
+        assert!(pep_version_satisfies("!=1.0.0+cpu", "1.0.0+gpu"));
+        assert!(pep_version_satisfies("==1.0.0", "1.0.0+gpu"));
     }
 
     #[test]
@@ -726,5 +1057,15 @@ develop = true
         } else {
             panic!("Expected compatible with None suggested_resolution");
         }
+
+        // Direct URL conflicts must be flagged Incompatible rather than recommending one URL
+        let url_conflict = [
+            ("api", "@ https://example.com/a.whl"),
+            ("worker", "@ https://example.com/b.whl"),
+        ];
+        assert!(matches!(
+            check_pep_constraints_compatibility(&url_conflict),
+            ConstraintCompatibility::Incompatible { .. }
+        ));
     }
 }

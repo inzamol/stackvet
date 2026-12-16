@@ -207,15 +207,34 @@ pub fn normalize_package_name(name: &str) -> String {
     stackvet_core::normalize_python_package_name(name)
 }
 
-/// Parses requirement spec like "requests>=2.28.0", "fastapi[all]~=0.100.0", "pytest"
+/// Parses requirement spec like "requests>=2.28.0", "fastapi[all]~=0.100.0", "pytest",
+/// or PEP 508 direct URL references ("mypkg @ https://example.com/pkg.whl").
 pub fn parse_requirement_spec(spec: &str) -> Option<(String, String)> {
     let trimmed = spec.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
         return None;
     }
 
+    // Strip inline comments starting with `#` preceded by whitespace (preserving URL fragments like `#egg=...`)
+    let mut without_comment = trimmed;
+    let bytes = trimmed.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' && idx > 0 && bytes[idx - 1].is_ascii_whitespace() {
+            without_comment = trimmed[..idx].trim();
+            break;
+        }
+    }
+
     // Strip environment markers: "requests; python_version >= '3.8'"
-    let clean_spec = trimmed.split(';').next().unwrap_or(trimmed).trim();
+    let clean_spec = without_comment
+        .split(';')
+        .next()
+        .unwrap_or(without_comment)
+        .trim();
+
+    if clean_spec.is_empty() {
+        return None;
+    }
 
     // Strip extras: "fastapi[all]" -> "fastapi"
     let (name_part, rest) = if let Some(bracket_idx) = clean_spec.find('[') {
@@ -228,15 +247,15 @@ pub fn parse_requirement_spec(spec: &str) -> Option<(String, String)> {
         };
         (name.trim(), after_extra.trim())
     } else {
-        // Find comparison operators: ==, >=, <=, ~=, !=, >, <
-        let op_indices: Vec<usize> = clean_spec
-            .match_indices(['=', '>', '<', '~', '!'])
-            .map(|(idx, _)| idx)
-            .collect();
-        if let Some(&first_op) = op_indices.first() {
-            (clean_spec[..first_op].trim(), clean_spec[first_op..].trim())
-        } else {
-            (clean_spec.trim(), "")
+        // Check for PEP 508 direct URL reference (`pkg @ https://...`) before version operators,
+        // since URLs may contain `=` in query parameters.
+        let first_op = clean_spec.find(['=', '>', '<', '~', '!']);
+        let at_idx = clean_spec.find('@');
+        match (at_idx, first_op) {
+            (Some(at), Some(op)) if at < op => (clean_spec[..at].trim(), clean_spec[at..].trim()),
+            (Some(at), None) => (clean_spec[..at].trim(), clean_spec[at..].trim()),
+            (_, Some(op)) => (clean_spec[..op].trim(), clean_spec[op..].trim()),
+            (_, None) => (clean_spec.trim(), ""),
         }
     };
 
@@ -974,6 +993,26 @@ driver = importlib.import_module("database_driver")
         assert_eq!(
             parse_requirement_spec("pydantic_core >= 2.0"),
             Some(("pydantic-core".to_string(), ">= 2.0".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_spec("requests>=2.28.0 # HTTP client"),
+            Some(("requests".to_string(), ">=2.28.0".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_spec(
+                "my_pkg @ https://example.com/pkg.whl?token=abc#egg=my_pkg # direct ref"
+            ),
+            Some((
+                "my-pkg".to_string(),
+                "@ https://example.com/pkg.whl?token=abc#egg=my_pkg".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_requirement_spec("fastapi[all] @ https://example.com/f.whl"),
+            Some((
+                "fastapi".to_string(),
+                "@ https://example.com/f.whl".to_string()
+            ))
         );
     }
 
