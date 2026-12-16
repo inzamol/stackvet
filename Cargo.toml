@@ -43,6 +43,7 @@ oxc_parser = "0.14"
 oxc_ast = "0.14"
 oxc_span = "0.14"
 oxc_allocator = "0.14"
+oxc_syntax = "0.14"
 
 # Manifests & Data
 serde = { version = "1.0", features = ["derive"] }

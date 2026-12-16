@@ -806,20 +806,32 @@ fn test_react_ast_edge_cases_globalthis_nested_fn_spreads_fragments_and_branches
     )
     .unwrap();
 
-    // 2. Unconditional hook inside a nested component defined inside an `if` branch -> NO RCT-002
+    // 2. Unconditional hooks inside nested function & ternary arrow components -> NO RCT-002;
+    // inner branch inside nested component -> 1 RCT-002; direct ternary hook -> 1 RCT-002.
     std::fs::write(
         app_dir.join("NestedComponent.tsx"),
         r#""use client";
 import React, { useState } from 'react';
-export function Outer({ enabled }: { enabled: boolean }) {
+export function Outer({ enabled, inner }: { enabled: boolean; inner: boolean }) {
+  const TernaryArrow = enabled
+    ? () => {
+        const [a] = useState(0);
+        return <span>{a}</span>;
+      }
+    : () => null;
   if (enabled) {
     function Child() {
       const [x] = useState(0);
+      if (inner) {
+        const [y] = useState(1);
+        return <div>{x + y}</div>;
+      }
       return <div>{x}</div>;
     }
     return <Child />;
   }
-  return null;
+  const direct = enabled ? useState(2) : null;
+  return <div>{direct ? <TernaryArrow /> : null}</div>;
 }
 "#,
     )
@@ -863,9 +875,10 @@ export function Maps({ items }: { items: { active: boolean; name: string }[] }) 
             d.location.file_path.ends_with("NestedComponent.tsx") && d.rule_id.0 == "RCT-002"
         })
         .collect();
-    assert!(
-        nested_rct002.is_empty(),
-        "Hook inside nested function body must not inherit outer conditional_depth: {:?}",
+    assert_eq!(
+        nested_rct002.len(),
+        2,
+        "Expected only inner branch (line 14) and direct ternary (line 20) RCT-002 findings, not unconditional hooks in Child/TernaryArrow: {:?}",
         nested_rct002
     );
 

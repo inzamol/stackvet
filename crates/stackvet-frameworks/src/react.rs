@@ -5,6 +5,7 @@ use oxc_ast::visit::walk;
 use oxc_ast::visit::Visit;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
+use oxc_syntax::scope::ScopeFlags;
 use stackvet_core::{
     byte_range_to_span, Analyzer, Diagnostic, DiagnosticLocation, LanguageTarget, ProjectContext,
     Severity,
@@ -203,12 +204,19 @@ impl<'a> Visit<'a> for ReactAstVisitor<'a> {
         walk::walk_import_declaration(self, decl);
     }
 
-    fn visit_function_body(&mut self, body: &FunctionBody<'a>) {
-        // Reset conditional depth at function/component boundaries so unconditional hooks
-        // inside a nested component/function defined within a branch are not misflagged.
+    fn visit_function(&mut self, func: &Function<'a>, flags: Option<ScopeFlags>) {
+        // Reset conditional depth at function/component boundaries (params and body)
+        // so surrounding branches or ternaries do not mark hooks in a component as conditional.
         let prev_depth = self.conditional_depth;
         self.conditional_depth = 0;
-        walk::walk_function_body(self, body);
+        walk::walk_function(self, func, flags);
+        self.conditional_depth = prev_depth;
+    }
+
+    fn visit_arrow_expression(&mut self, expr: &ArrowFunctionExpression<'a>) {
+        let prev_depth = self.conditional_depth;
+        self.conditional_depth = 0;
+        walk::walk_arrow_expression(self, expr);
         self.conditional_depth = prev_depth;
     }
 
