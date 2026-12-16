@@ -142,6 +142,102 @@ pub fn parse_name_status(output: &str, root: &Path) -> Vec<ChangedFile> {
     files
 }
 
+/// Parses `git diff -z --name-status` NUL-delimited output into ChangedFile items without escaping issues.
+pub fn parse_name_status_nul(output: &[u8], root: &Path) -> Vec<ChangedFile> {
+    let mut files = Vec::new();
+    let mut records = output.split(|&b| b == 0);
+
+    while let Some(status_bytes) = records.next() {
+        if status_bytes.is_empty() {
+            continue;
+        }
+        let status = String::from_utf8_lossy(status_bytes);
+        if status.starts_with('R') || status.starts_with('C') {
+            let Some(old_bytes) = records.next() else {
+                break;
+            };
+            let Some(new_bytes) = records.next() else {
+                break;
+            };
+            let old_rel = String::from_utf8_lossy(old_bytes);
+            let new_rel = String::from_utf8_lossy(new_bytes);
+            if is_within_repo_boundary(Path::new(new_rel.as_ref()), root) {
+                files.push(ChangedFile::new(
+                    root.join(new_rel.as_ref()),
+                    FileDiffKind::Renamed {
+                        from: root.join(old_rel.as_ref()),
+                    },
+                ));
+            }
+        } else {
+            let Some(path_bytes) = records.next() else {
+                break;
+            };
+            let rel = String::from_utf8_lossy(path_bytes);
+            if is_within_repo_boundary(Path::new(rel.as_ref()), root) {
+                let kind = match status.chars().next().unwrap_or('M') {
+                    'A' => FileDiffKind::Added,
+                    'D' => FileDiffKind::Deleted,
+                    _ => FileDiffKind::Modified,
+                };
+                files.push(ChangedFile::new(root.join(rel.as_ref()), kind));
+            }
+        }
+    }
+
+    files
+}
+
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut bytes: Vec<u8> = Vec::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('\\') => bytes.push(b'\\'),
+                    Some('"') => bytes.push(b'"'),
+                    Some('t') => bytes.push(b'\t'),
+                    Some('n') => bytes.push(b'\n'),
+                    Some('r') => bytes.push(b'\r'),
+                    Some('a') => bytes.push(0x07),
+                    Some('b') => bytes.push(0x08),
+                    Some('f') => bytes.push(0x0c),
+                    Some('v') => bytes.push(0x0b),
+                    Some(d1 @ '0'..='7') => {
+                        let mut oct = String::new();
+                        oct.push(d1);
+                        for _ in 0..2 {
+                            if let Some(d @ '0'..='7') = chars.peek().copied() {
+                                oct.push(d);
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Ok(val) = u8::from_str_radix(&oct, 8) {
+                            bytes.push(val);
+                        }
+                    }
+                    Some(other) => {
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                    }
+                    None => bytes.push(b'\\'),
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Parses unified diff text into line ranges per file.
 pub fn parse_unified_diff_hunks(
     diff_content: &str,
@@ -152,18 +248,13 @@ pub fn parse_unified_diff_hunks(
 
     for line in diff_content.lines() {
         if let Some(rest) = line.strip_prefix("+++ ") {
-            let raw = rest.trim().trim_matches('"');
+            let raw = unquote_git_path(rest);
             if raw == "/dev/null" {
                 current_file = None;
             } else {
-                let rel = if let Some(stripped) = raw.strip_prefix("b/") {
-                    stripped
-                } else {
-                    raw
-                };
-                let target = root.join(rel);
-                if is_within_repo_boundary(&target, root) {
-                    current_file = Some(target);
+                let rel = raw.strip_prefix("b/").unwrap_or(&raw);
+                if is_within_repo_boundary(Path::new(rel), root) {
+                    current_file = Some(root.join(rel));
                 } else {
                     tracing::warn!("Diff targets path escaping repository boundary: {}", raw);
                     current_file = None;
@@ -249,9 +340,17 @@ pub fn collect_git_diff(
     let merge_base = get_merge_base(root, &base, head)?;
     let compare_target = &merge_base;
 
-    // 1. Get changed files using name-status
+    // 1. Get changed files using NUL-delimited --relative --name-status
     let status_output = Command::new("git")
-        .args(["diff", "--name-status", "-M", compare_target, head])
+        .args([
+            "diff",
+            "--relative",
+            "-z",
+            "--name-status",
+            "-M",
+            compare_target,
+            head,
+        ])
         .current_dir(root)
         .output()
         .with_context(|| {
@@ -272,12 +371,11 @@ pub fn collect_git_diff(
         );
     }
 
-    let stdout_str = String::from_utf8_lossy(&status_output.stdout);
-    let mut changed_files = parse_name_status(&stdout_str, root);
+    let mut changed_files = parse_name_status_nul(&status_output.stdout, root);
 
-    // 2. Get line hunks
+    // 2. Get line hunks relative to scan root
     let hunk_output = Command::new("git")
-        .args(["diff", "-U0", compare_target, head])
+        .args(["diff", "--relative", "-U0", compare_target, head])
         .current_dir(root)
         .output();
 
@@ -302,30 +400,90 @@ pub fn collect_git_diff(
     })
 }
 
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut norm = PathBuf::new();
+    let mut normal_depth: usize = 0;
+    let mut has_root = false;
+
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                norm.push(p.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                has_root = true;
+                norm.push(comp.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normal_depth > 0 {
+                    norm.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    norm.push(comp.as_os_str());
+                }
+            }
+            std::path::Component::Normal(c) => {
+                norm.push(c);
+                normal_depth += 1;
+            }
+        }
+    }
+    norm
+}
+
 /// Validates that a file path is safely contained within the repository root boundary,
 /// protecting against path traversal attempts (e.g. `../../etc/passwd` or outside absolute paths).
 pub fn is_within_repo_boundary(candidate: &Path, root: &Path) -> bool {
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let full = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
         root.join(candidate)
     };
-    if let Ok(canon_full) = full.canonicalize() {
-        canon_full.starts_with(&canonical_root)
-    } else {
-        // For non-existent / deleted paths, resolve lexical components
-        let mut norm = PathBuf::new();
-        for comp in full.components() {
-            match comp {
-                std::path::Component::ParentDir => {
-                    norm.pop();
-                }
-                std::path::Component::CurDir => {}
-                c => norm.push(c),
-            }
+
+    if let Ok(canonical_root) = root.canonicalize() {
+        if let Ok(canon_full) = full.canonicalize() {
+            return canon_full.starts_with(&canonical_root);
         }
-        norm.starts_with(&canonical_root) || norm.starts_with(root)
+        // For deleted/non-existent paths, anchor the nearest existing ancestor
+        // (detecting symlinked parent directories escaping root), then normalize tail.
+        let mut cur = full.as_path();
+        let mut tail_parts: Vec<&std::ffi::OsStr> = Vec::new();
+        while let Some(parent) = cur.parent() {
+            match cur.components().next_back() {
+                Some(std::path::Component::Normal(name)) => tail_parts.push(name),
+                Some(std::path::Component::ParentDir) => {
+                    tail_parts.push(std::ffi::OsStr::new(".."))
+                }
+                _ => {}
+            }
+            if !parent.as_os_str().is_empty() {
+                if let Ok(canon_parent) = parent.canonicalize() {
+                    if !canon_parent.starts_with(&canonical_root) {
+                        return false;
+                    }
+                    let mut anchored = canon_parent;
+                    for part in tail_parts.iter().rev() {
+                        anchored.push(part);
+                    }
+                    let resolved = lexical_normalize(&anchored);
+                    return resolved.starts_with(&canonical_root);
+                }
+            }
+            cur = parent;
+        }
+    }
+
+    let norm_root = lexical_normalize(root);
+    let norm_full = lexical_normalize(&full);
+    if norm_root.as_os_str().is_empty() {
+        !norm_full.is_absolute()
+            && !matches!(
+                norm_full.components().next(),
+                Some(std::path::Component::ParentDir)
+            )
+    } else {
+        norm_full.starts_with(&norm_root)
     }
 }
 
@@ -336,9 +494,8 @@ pub fn parse_explicit_files(files_arg: &str, root: &Path) -> Vec<ChangedFile> {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .filter_map(|s| {
-            let path = root.join(s);
-            if is_within_repo_boundary(&path, root) {
-                Some(ChangedFile::new(path, FileDiffKind::Modified))
+            if is_within_repo_boundary(Path::new(s), root) {
+                Some(ChangedFile::new(root.join(s), FileDiffKind::Modified))
             } else {
                 tracing::warn!("Rejecting path outside repository boundary: {}", s);
                 None
@@ -399,8 +556,11 @@ impl PrAnalysisResult {
         for d in head_diagnostics {
             let fp = stackvet_core::BaselineData::compute_fingerprint(d);
 
-            // A diagnostic is "new" only if the base revision did not report it.
-            if !base_fingerprints.contains(&fp) {
+            // A diagnostic is "new" only if the base revision did not report it,
+            // and (when changed_files is non-empty) it falls inside the PR's changed files/hunks.
+            let in_pr_scope =
+                changed_files.is_empty() || diagnostic_matches_changed_files(d, &changed_files);
+            if !base_fingerprints.contains(&fp) && in_pr_scope {
                 new_diagnostics.push(d.clone());
             } else {
                 existing_diagnostics.push(d.clone());
@@ -514,10 +674,10 @@ impl PrAnalysisResult {
                 };
                 md.push_str(&format!(
                     "| `{}` | **{}** | `{}` | {} |\n",
-                    d.rule_id.0,
-                    d.severity.as_str(),
-                    loc,
-                    d.message
+                    escape_markdown_table_cell(&d.rule_id.0),
+                    escape_markdown_table_cell(d.severity.as_str()),
+                    escape_markdown_table_cell(&loc),
+                    escape_markdown_table_cell(&d.message)
                 ));
             }
             md.push('\n');
@@ -560,6 +720,50 @@ impl PrAnalysisResult {
         }
         annotations
     }
+}
+
+fn escape_markdown_table_cell(s: &str) -> String {
+    s.replace('|', "\\|")
+        .replace("\r\n", "<br>")
+        .replace(['\n', '\r'], "<br>")
+}
+
+fn normalize_comparable_path(path: &Path) -> (bool, String) {
+    let clean = lexical_normalize(path)
+        .to_string_lossy()
+        .replace(r"\\?\", "")
+        .replace('\\', "/");
+    (path.is_absolute(), clean)
+}
+
+fn paths_match_pr_file(diag_path: &Path, changed_path: &Path) -> bool {
+    let (d_abs, d_str) = normalize_comparable_path(diag_path);
+    let (c_abs, c_str) = normalize_comparable_path(changed_path);
+    if d_str == c_str {
+        return true;
+    }
+    if !d_abs && c_abs {
+        return c_str.ends_with(&format!("/{d_str}"));
+    }
+    if d_abs && !c_abs {
+        return d_str.ends_with(&format!("/{c_str}"));
+    }
+    false
+}
+
+fn diagnostic_matches_changed_files(d: &Diagnostic, changed_files: &[ChangedFile]) -> bool {
+    changed_files.iter().any(|cf| {
+        if !paths_match_pr_file(&d.location.file_path, &cf.path) {
+            return false;
+        }
+        if cf.changed_lines.is_empty() {
+            return true;
+        }
+        match &d.location.span {
+            Some(span) => (span.start_line..=span.end_line).any(|line| cf.touches_line(line)),
+            None => true,
+        }
+    })
 }
 
 fn escape_workflow_property(s: &str) -> String {
@@ -728,5 +932,91 @@ mod tests {
         let files = parse_unified_diff_hunks(malicious_diff, root);
         assert_eq!(files.len(), 1);
         assert!(files.contains_key(&root.join("src/app.py")));
+    }
+
+    #[test]
+    fn test_is_within_repo_boundary_relative_and_symlink_escape() {
+        assert!(!is_within_repo_boundary(
+            Path::new("../../test_repo/evil.py"),
+            Path::new("test_repo")
+        ));
+        assert!(is_within_repo_boundary(
+            Path::new("./src/new.py"),
+            Path::new(".")
+        ));
+        assert!(!is_within_repo_boundary(
+            Path::new("../outside.py"),
+            Path::new(".")
+        ));
+
+        // Existing repo root + missing parent dir + terminal traversal must still be rejected
+        let temp_repo = std::env::temp_dir().join(format!(
+            "stackvet_boundary_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_repo).unwrap();
+        assert!(!is_within_repo_boundary(
+            Path::new("missing/../../../outside.py"),
+            &temp_repo
+        ));
+        let _ = fs::remove_dir_all(&temp_repo);
+    }
+
+    #[test]
+    fn test_git_octal_quoted_and_nul_name_status_decoding() {
+        let root = Path::new("/workspace");
+        let nul_bytes = b"M\0src/caf\xc3\xa9.py\0";
+        let files = parse_name_status_nul(nul_bytes, root);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, root.join("src/café.py"));
+
+        let quoted_diff = "+++ \"b/src/caf\\303\\251.py\"\n@@ -1,1 +1,2 @@\n+x = 1\n";
+        let hunks = parse_unified_diff_hunks(quoted_diff, root);
+        assert!(hunks.contains_key(&root.join("src/café.py")));
+    }
+
+    #[test]
+    fn test_collect_git_diff_subdirectory_uses_relative_paths() {
+        let repo = std::env::temp_dir().join(format!(
+            "stackvet_subdir_git_diff_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let sub_src = repo.join("project").join("src");
+        fs::create_dir_all(&sub_src).unwrap();
+
+        let run_git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("run git")
+        };
+
+        assert!(run_git(&["init", "-b", "main"]).status.success());
+        let _ = run_git(&["config", "user.name", "StackVet Test"]);
+        let _ = run_git(&["config", "user.email", "test@example.com"]);
+
+        let file_a = sub_src.join("a.py");
+        fs::write(&file_a, "x = 1\n").unwrap();
+        assert!(run_git(&["add", "."]).status.success());
+        assert!(run_git(&["commit", "-m", "init"]).status.success());
+
+        fs::write(&file_a, "x = 1\ny = 2\n").unwrap();
+        assert!(run_git(&["add", "."]).status.success());
+        assert!(run_git(&["commit", "-m", "update a.py"]).status.success());
+
+        let subdir = repo.join("project");
+        let diff = collect_git_diff(&subdir, Some("HEAD~1"), Some("HEAD")).unwrap();
+        assert_eq!(diff.changed_files.len(), 1);
+        assert_eq!(diff.changed_files[0].path, subdir.join("src/a.py"));
+        assert!(!diff.changed_files[0].changed_lines.is_empty());
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }

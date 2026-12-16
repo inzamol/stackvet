@@ -16,9 +16,9 @@ pub fn extract_python_package_name(req: &str) -> &str {
     &trimmed[..end]
 }
 
-/// Normalizes Python package names according to PEP 503 (lowercase, underscores/dots to hyphens)
+/// Normalizes Python package names according to PEP 503 (lowercase, `[-_.]+` collapsed to `-`).
 pub fn normalize_python_package_name(name: &str) -> String {
-    name.to_lowercase().replace(['_', '.'], "-")
+    stackvet_core::normalize_python_package_name(name)
 }
 
 /// Injects dependency into pyproject.toml without altering existing formatting or comments
@@ -407,7 +407,16 @@ impl FixVerificationResult {
     }
 }
 
-/// Applies a surgical span replacement to a text document
+fn char_col_to_byte_offset(line: &str, col_1_based: usize) -> usize {
+    let target_char = col_1_based.saturating_sub(1);
+    line.char_indices()
+        .nth(target_char)
+        .map(|(byte_idx, _)| byte_idx)
+        .unwrap_or(line.len())
+}
+
+/// Applies a surgical span replacement to a text document.
+/// Lines and columns in `TextSpan` are 1-based, with columns counting Unicode characters.
 pub fn apply_span_replacement(content: &str, span: &TextSpan, replacement: &str) -> Result<String> {
     if span.start_line == 0 || span.end_line < span.start_line {
         anyhow::bail!(
@@ -417,21 +426,21 @@ pub fn apply_span_replacement(content: &str, span: &TextSpan, replacement: &str)
         );
     }
 
-    let mut char_offset = 0;
+    let mut byte_offset = 0;
     let mut span_start_byte = None;
     let mut span_end_byte = None;
 
     for (idx, line) in content.split_inclusive('\n').enumerate() {
         let line_num = idx + 1;
         if line_num == span.start_line {
-            let col = (span.start_col.saturating_sub(1)).min(line.len());
-            span_start_byte = Some(char_offset + col);
+            let col = char_col_to_byte_offset(line, span.start_col);
+            span_start_byte = Some(byte_offset + col);
         }
         if line_num == span.end_line {
-            let col = (span.end_col.saturating_sub(1)).min(line.len());
-            span_end_byte = Some(char_offset + col);
+            let col = char_col_to_byte_offset(line, span.end_col);
+            span_end_byte = Some(byte_offset + col);
         }
-        char_offset += line.len();
+        byte_offset += line.len();
     }
 
     if span_start_byte.is_none() {
@@ -439,7 +448,7 @@ pub fn apply_span_replacement(content: &str, span: &TextSpan, replacement: &str)
     }
 
     let start = span_start_byte.unwrap();
-    let end = span_end_byte.unwrap_or(char_offset).max(start);
+    let end = span_end_byte.unwrap_or(byte_offset).max(start);
 
     if start > content.len() || end > content.len() {
         anyhow::bail!("Span byte offset exceeds content bounds");
@@ -1196,5 +1205,17 @@ requests = "^2.31.0"
         assert!(!modified.contains("unused-poetry-pkg"));
         assert!(modified.contains("requests = \"^2.31.0\""));
         assert!(modified.contains("name = \"hybrid-app\""));
+    }
+
+    #[test]
+    fn test_apply_span_replacement_with_multibyte_utf8() {
+        let content = "# 🚀 café\nconst msg = \"日本\"; badCall()\n";
+        // Line 2: 'const msg = "日本"; ' has 18 Unicode chars ('日','本' are 3 bytes each)
+        let bad_col = "const msg = \"日本\"; ".chars().count() + 1;
+        let bad_end = bad_col + "badCall()".chars().count();
+        let span = TextSpan::single_line(2, bad_col, bad_end);
+
+        let updated = apply_span_replacement(content, &span, "goodCall()").unwrap();
+        assert_eq!(updated, "# 🚀 café\nconst msg = \"日本\"; goodCall()\n");
     }
 }

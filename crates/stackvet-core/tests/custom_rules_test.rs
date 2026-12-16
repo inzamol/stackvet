@@ -97,3 +97,29 @@ fn test_custom_rule_file_pattern_filter() {
     let diags = evaluate_custom_rules(&dir, &[py_file], &[rule]);
     assert!(diags.is_empty());
 }
+
+#[test]
+fn test_custom_rule_uses_unicode_char_columns_with_multibyte_prefix() {
+    let dir = temp_test_dir("custom_utf8_col");
+    let py_file = dir.join("app.py");
+    // '🚀' is 4 UTF-8 bytes (1 char), followed by space, then "TODO" starts at col 5
+    fs::write(&py_file, "# 🚀 TODO fix this\n").unwrap();
+
+    let rule = CustomRuleDefinition {
+        id: "CUSTOM-002".to_string(),
+        name: "No TODO".to_string(),
+        severity: Severity::Warning,
+        category: "custom".to_string(),
+        pattern: "TODO".to_string(),
+        files: vec![],
+        message: "TODO found".to_string(),
+        remediation: "Resolve TODO".to_string(),
+    };
+
+    let diags = evaluate_custom_rules(&dir, &[py_file], &[rule]);
+    assert_eq!(diags.len(), 1);
+    let span = diags[0].location.span.expect("span must be present");
+    assert_eq!(span.start_line, 1);
+    assert_eq!(span.start_col, 5); // '#', ' ', '🚀', ' ' = 4 chars -> 'T' at col 5
+    assert_eq!(span.end_col, 9);
+}

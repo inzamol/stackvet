@@ -95,7 +95,8 @@ impl SecurityAnalyzer {
             // Locked packages take precedence for exact version checking
             if !py_info.locked_packages.is_empty() {
                 for (pkg, ver) in &py_info.locked_packages {
-                    if seen.insert(("PyPI".to_string(), pkg.to_lowercase(), ver.clone())) {
+                    let norm_pkg = crate::vuln_cache::normalize_pkg_name(pkg, "PyPI");
+                    if seen.insert(("PyPI".to_string(), norm_pkg, ver.clone())) {
                         packages_to_audit.push((
                             pkg.clone(),
                             "PyPI".to_string(),
@@ -106,7 +107,8 @@ impl SecurityAnalyzer {
                 }
             } else {
                 for (pkg, ver) in &py_info.direct_dependencies {
-                    if seen.insert(("PyPI".to_string(), pkg.to_lowercase(), ver.clone())) {
+                    let norm_pkg = crate::vuln_cache::normalize_pkg_name(pkg, "PyPI");
+                    if seen.insert(("PyPI".to_string(), norm_pkg, ver.clone())) {
                         packages_to_audit.push((
                             pkg.clone(),
                             "PyPI".to_string(),

@@ -265,3 +265,78 @@ fn test_github_annotations_escaping() {
     assert!(text.contains("title=RULE%3A1%2C2"));
     assert!(text.contains("Message with %25 and %0A newlines"));
 }
+
+#[test]
+#[allow(clippy::single_range_in_vec_init)]
+fn test_pr_analysis_scopes_to_changed_files_without_baseline() {
+    let root = Path::new("/workspace");
+    let modified_path = root.join("src/modified.py");
+    let untouched_path = root.join("src/untouched.py");
+
+    let mut changed_file = ChangedFile::new(modified_path.clone(), FileDiffKind::Modified);
+    changed_file.changed_lines = vec![10..=15];
+
+    let d_in_diff = Diagnostic {
+        rule_id: RuleId::new("DEP-001"),
+        message: "Violation on modified line".to_string(),
+        severity: Severity::Error,
+        location: DiagnosticLocation::new(modified_path.clone())
+            .with_span(TextSpan::single_line(12, 1, 5)),
+        language: LanguageTarget::Python,
+        ..Default::default()
+    };
+    let d_out_of_hunk = Diagnostic {
+        rule_id: RuleId::new("DEP-002"),
+        message: "Pre-existing violation outside diff hunk".to_string(),
+        severity: Severity::Warning,
+        location: DiagnosticLocation::new(modified_path).with_span(TextSpan::single_line(99, 1, 5)),
+        language: LanguageTarget::Python,
+        ..Default::default()
+    };
+    let d_untouched = Diagnostic {
+        rule_id: RuleId::new("DEP-003"),
+        message: "Pre-existing violation in untouched file".to_string(),
+        severity: Severity::Warning,
+        location: DiagnosticLocation::new(untouched_path).with_span(TextSpan::single_line(3, 1, 5)),
+        language: LanguageTarget::Python,
+        ..Default::default()
+    };
+
+    // No baseline diagnostics provided: changed_files must still filter out untouched lines/files
+    let result = PrAnalysisResult::analyze(
+        vec![changed_file],
+        &[d_in_diff, d_out_of_hunk, d_untouched],
+        &[],
+    );
+    assert_eq!(result.new_diagnostics.len(), 1);
+    assert_eq!(result.new_diagnostics[0].rule_id.0, "DEP-001");
+    assert_eq!(result.existing_diagnostics.len(), 2);
+}
+
+#[test]
+fn test_repo_boundary_handles_relative_roots_and_traversal() {
+    let rel_root = Path::new("test_repo");
+    let parsed_rel = parse_explicit_files("../../test_repo/evil.py,normal/path.py", rel_root);
+    assert_eq!(parsed_rel.len(), 1);
+    assert_eq!(parsed_rel[0].path, rel_root.join("normal/path.py"));
+
+    let dot_root = Path::new(".");
+    let parsed_dot = parse_explicit_files("../outside.py,src/new.py", dot_root);
+    assert_eq!(parsed_dot.len(), 1);
+    assert_eq!(parsed_dot[0].path, dot_root.join("src/new.py"));
+}
+
+#[test]
+fn test_pr_markdown_escapes_pipes_and_newlines() {
+    let d = Diagnostic {
+        rule_id: RuleId::new("PY-001"),
+        message: "Pipe | break\nSecond line".to_string(),
+        severity: Severity::Error,
+        location: DiagnosticLocation::new("src/a.py").with_span(TextSpan::single_line(1, 1, 2)),
+        language: LanguageTarget::Python,
+        ..Default::default()
+    };
+    let res = PrAnalysisResult::analyze(vec![], &[d], &[]);
+    let md = res.render_markdown_comment();
+    assert!(md.contains("Pipe \\| break<br>Second line"));
+}

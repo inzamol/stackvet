@@ -1189,3 +1189,53 @@ fn test_incremental_scan_adds_new_import_cycle_reported_on_unchanged_file() {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn test_cli_incremental_scan_invalidates_when_offline_flag_changes() {
+    let repo = make_temp_repo("cli_offline_toggle");
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[project]\nname = 'offline-toggle'\nversion = '0.1.0'\ndependencies = ['requests==2.31.0']\n",
+    )
+    .unwrap();
+    fs::write(repo.join("main.py"), "import requests\n").unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_stackvet");
+
+    // 1. Offline incremental scan caches skipped/SEC-001 state
+    let out1 = Command::new(exe)
+        .arg("--path")
+        .arg(&repo)
+        .arg("--incremental")
+        .arg("--offline")
+        .arg("--format")
+        .arg("json")
+        .arg("scan")
+        .output()
+        .expect("Run offline incremental scan");
+
+    let val1: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out1.stdout)).expect("parse out1");
+    assert_eq!(val1["summary"]["vulnerability_check"]["status"], "skipped");
+
+    // 2. Subsequent online incremental scan must NOT return stale offline cache hit
+    let out2 = Command::new(exe)
+        .arg("--path")
+        .arg(&repo)
+        .arg("--incremental")
+        .arg("--format")
+        .arg("json")
+        .arg("scan")
+        .output()
+        .expect("Run online incremental scan");
+
+    let val2: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out2.stdout)).expect("parse out2");
+    assert_ne!(
+        val2["summary"]["vulnerability_check"]["status"],
+        "skipped",
+        "Online incremental scan must invalidate offline cache entry instead of serving stale skipped status"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}

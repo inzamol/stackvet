@@ -564,8 +564,8 @@ pub fn evaluate_custom_rules(
             for (line_idx, line_text) in content.lines().enumerate() {
                 if let Some(mat) = compiled_regex.find(line_text) {
                     let line_num = line_idx + 1;
-                    let start_col = mat.start() + 1;
-                    let end_col = mat.end() + 1;
+                    let start_col = line_text[..mat.start()].chars().count() + 1;
+                    let end_col = line_text[..mat.end()].chars().count() + 1;
                     let snippet = line_text.trim().to_string();
 
                     diagnostics.push(

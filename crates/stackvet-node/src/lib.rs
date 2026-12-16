@@ -204,34 +204,48 @@ pub fn parse_node_imports_with_diagnostics(
 /// "./utils" -> None (local import)
 /// "@/components/Button" -> None (path alias)
 pub fn extract_package_name(specifier: &str) -> Option<String> {
-    if specifier.starts_with('.')
-        || specifier.starts_with('/')
-        || specifier.starts_with("@/")
-        || specifier.starts_with("~/")
-        || specifier.starts_with('#')
-        || specifier.starts_with("node:")
-        || specifier.starts_with("bun:")
-        || specifier.starts_with("deno:")
+    let trimmed = specifier.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("@/")
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("node:")
+        || trimmed.starts_with("bun:")
+        || trimmed.starts_with("deno:")
     {
         return None;
     }
-    let parts: Vec<&str> = specifier.split('/').collect();
-    if specifier.starts_with('@') {
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if trimmed.starts_with('@') {
         if parts[0] == "@" {
             return None;
         }
         if parts.len() >= 2 {
             Some(format!("{}/{}", parts[0], parts[1]))
         } else {
-            Some(specifier.to_string())
+            Some(trimmed.to_string())
         }
     } else {
-        parts.first().map(|s| s.to_string())
+        parts
+            .first()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
     }
+}
+
+/// Strips line comments, block comments, and trailing commas from JSONC, failing on unterminated block comments.
+pub fn strip_json_comments_checked(content: &str) -> Result<String> {
+    strip_json_comments_inner(content).map_err(|msg| anyhow::anyhow!(msg))
 }
 
 /// Strips line comments, block comments, and trailing commas from JSONC (tsconfig.json / jsconfig.json)
 pub fn strip_json_comments(content: &str) -> String {
+    strip_json_comments_inner(content).unwrap_or_default()
+}
+
+fn strip_json_comments_inner(content: &str) -> std::result::Result<String, &'static str> {
     let mut out = String::with_capacity(content.len());
     let mut chars = content.chars().peekable();
     let mut in_string = false;
@@ -260,11 +274,16 @@ pub fn strip_json_comments(content: &str) -> String {
             }
         } else if c == '/' && chars.peek() == Some(&'*') {
             chars.next();
+            let mut closed = false;
             while let Some(nc) = chars.next() {
                 if nc == '*' && chars.peek() == Some(&'/') {
                     chars.next();
+                    closed = true;
                     break;
                 }
+            }
+            if !closed {
+                return Err("Unterminated block comment '/*' in JSONC");
             }
         } else {
             out.push(c);
@@ -274,8 +293,29 @@ pub fn strip_json_comments(content: &str) -> String {
     let mut result = String::with_capacity(out.len());
     let out_chars: Vec<char> = out.chars().collect();
     let mut i = 0;
+    let mut in_str = false;
+    let mut esc = false;
     while i < out_chars.len() {
-        if out_chars[i] == ',' {
+        let ch = out_chars[i];
+        if in_str {
+            result.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            result.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
             let mut j = i + 1;
             while j < out_chars.len() && out_chars[j].is_whitespace() {
                 j += 1;
@@ -285,11 +325,11 @@ pub fn strip_json_comments(content: &str) -> String {
                 continue;
             }
         }
-        result.push(out_chars[i]);
+        result.push(ch);
         i += 1;
     }
 
-    result
+    Ok(result)
 }
 
 /// Parses compilerOptions.paths and compilerOptions.baseUrl from tsconfig.json or jsconfig.json
@@ -827,28 +867,50 @@ pub fn detect_node_project_with_diagnostics(
             None
         } else {
             match fs::read_to_string(&pkg_json) {
-                Ok(content) => {
-                    let clean = strip_json_comments(&content);
-                    match serde_json::from_str::<serde_json::Value>(&clean) {
+                Ok(content) => match strip_json_comments_checked(&content) {
+                    Ok(clean) => match serde_json::from_str::<serde_json::Value>(&clean) {
                         Ok(val) => {
                             pkg_val = Some(val);
-                            match parse_package_json(&content, &pkg_json) {
+                            match parse_package_json(&clean, &pkg_json) {
                                 Ok(inf) => Some(inf),
                                 Err(e) => {
                                     diags.push(
-                                    Diagnostic::builder("DISC-004", Severity::Error, LanguageTarget::Node)
-                                        .message(format!("Invalid configuration in 'package.json': {}", e))
+                                        Diagnostic::builder(
+                                            "DISC-004",
+                                            Severity::Error,
+                                            LanguageTarget::Node,
+                                        )
+                                        .message(format!(
+                                            "Invalid configuration in 'package.json': {}",
+                                            e
+                                        ))
                                         .location(DiagnosticLocation::new(pkg_json.clone()))
                                         .explanation("The package.json manifest could not be parsed into project metadata.")
                                         .remediation("Verify the dependencies and structure of package.json.")
                                         .build(),
-                                );
+                                    );
                                     None
                                 }
                             }
                         }
                         Err(e) => {
                             diags.push(
+                                Diagnostic::builder(
+                                    "DISC-004",
+                                    Severity::Error,
+                                    LanguageTarget::Node,
+                                )
+                                .message(format!("Malformed manifest 'package.json': {}", e))
+                                .location(DiagnosticLocation::new(pkg_json.clone()))
+                                .explanation("The package.json manifest contains invalid JSON syntax or corrupted structure.")
+                                .remediation("Validate and correct JSON syntax in package.json.")
+                                .build(),
+                            );
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        diags.push(
                             Diagnostic::builder("DISC-004", Severity::Error, LanguageTarget::Node)
                                 .message(format!("Malformed manifest 'package.json': {}", e))
                                 .location(DiagnosticLocation::new(pkg_json.clone()))
@@ -856,10 +918,9 @@ pub fn detect_node_project_with_diagnostics(
                                 .remediation("Validate and correct JSON syntax in package.json.")
                                 .build(),
                         );
-                            None
-                        }
+                        None
                     }
-                }
+                },
                 Err(e) => {
                     diags.push(
                     Diagnostic::builder("DISC-001", Severity::Warning, LanguageTarget::Node)
@@ -1334,6 +1395,65 @@ async function load() {
         let resolved_missing =
             resolve_package_subpath_import(&temp_dir, &info.package_imports, "#internal/missing");
         assert!(resolved_missing.is_none());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_jsonc_package_json_and_string_comma_preservation() {
+        assert_eq!(extract_package_name(""), None);
+        assert_eq!(extract_package_name("   "), None);
+
+        let stripped = strip_json_comments(
+            r#"{
+                // line comment
+                "cmd": "echo [1, ]",
+                "dependencies": {
+                    "zod": "^3.22.0",
+                },
+            }"#,
+        );
+        let parsed_val: serde_json::Value = serde_json::from_str(&stripped).unwrap();
+        assert_eq!(parsed_val["cmd"], "echo [1, ]");
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "stackvet_jsonc_pkg_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(
+            temp_dir.join("package.json"),
+            r#"{
+                // JSONC comment in package.json
+                "name": "jsonc-app",
+                "dependencies": {
+                    "zod": "^3.22.0",
+                },
+            }"#,
+        )
+        .unwrap();
+
+        let (info_opt, diags) = detect_node_project_with_diagnostics(&temp_dir);
+        assert!(diags.is_empty(), "Unexpected diagnostics: {:?}", diags);
+        let info = info_opt.expect("JSONC package.json must parse cleanly");
+        assert!(info.dependencies.contains_key("zod"));
+
+        // Unterminated block comment must be rejected with DISC-004
+        fs::write(
+            temp_dir.join("package.json"),
+            r#"{"dependencies":{"zod":"^3.22.0"}} /* unfinished"#,
+        )
+        .unwrap();
+        let (bad_info, bad_diags) = detect_node_project_with_diagnostics(&temp_dir);
+        assert!(bad_info.is_none());
+        assert!(
+            bad_diags.iter().any(|d| d.rule_id.0 == "DISC-004"),
+            "Unterminated block comment must trigger DISC-004: {:?}",
+            bad_diags
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

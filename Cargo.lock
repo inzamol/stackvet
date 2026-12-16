@@ -2152,7 +2152,11 @@ name = "stackvet-frameworks"
 version = "0.3.3"
 dependencies = [
  "anyhow",
+ "oxc_allocator",
  "oxc_ast",
+ "oxc_parser",
+ "oxc_span",
+ "oxc_syntax",
  "ruff_python_ast",
  "ruff_python_parser",
  "stackvet-core",

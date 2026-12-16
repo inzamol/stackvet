@@ -919,7 +919,12 @@ impl Reporter {
             let loc_str = d.location.display_location();
             rows.push_str(&format!(
                 "<tr><td><code>{}</code></td><td><span style=\"color:{};font-weight:bold;\">{}</span></td><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
-                d.rule_id.as_str(), sev_color, d.severity.as_str(), d.language.as_str(), loc_str, d.message
+                escape_html(d.rule_id.as_str()),
+                sev_color,
+                escape_html(d.severity.as_str()),
+                escape_html(d.language.as_str()),
+                escape_html(&loc_str),
+                escape_html(&d.message)
             ));
         }
 
@@ -981,13 +986,28 @@ impl Reporter {
 </body>
 </html>"#,
             score = score,
-            grade = grade,
+            grade = escape_html(grade),
             total = diagnostics.len(),
             clusters = root_causes.len(),
             breakdown_html = breakdown_html,
             rows = rows
         )
     }
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1079,30 +1099,36 @@ pub fn relativize_sarif_uri(
             }
         }
 
-        // 2. Uncanonicalized fallback: compare uncanonicalized path with uncanonicalized root
+        // 2. Uncanonicalized fallback: compare uncanonicalized path components cleanly
         if stripped_rel.is_none() {
             let clean_root = root
                 .to_string_lossy()
                 .replace(r"\\?\", "")
                 .replace('\\', "/");
-            let norm_root = clean_root.trim_end_matches('/');
 
-            let has_boundary = p_clean.len() == norm_root.len()
-                || p_clean.as_bytes().get(norm_root.len()) == Some(&b'/');
+            if p_clean.starts_with('/') == clean_root.starts_with('/') {
+                let norm_root = clean_root.trim_end_matches('/');
+                let p_comps: Vec<&str> = p_clean.split('/').filter(|s| !s.is_empty()).collect();
+                let root_comps: Vec<&str> =
+                    norm_root.split('/').filter(|s| !s.is_empty()).collect();
 
-            #[cfg(windows)]
-            let matches_prefix = p_clean
-                .to_lowercase()
-                .starts_with(&norm_root.to_lowercase())
-                && has_boundary;
-            #[cfg(not(windows))]
-            let matches_prefix = p_clean.starts_with(norm_root) && has_boundary;
-
-            if matches_prefix {
-                let remainder = &p_clean[norm_root.len()..];
-                let rel = remainder.trim_start_matches('/');
-                if !rel.is_empty() {
-                    stripped_rel = Some(std::path::PathBuf::from(rel));
+                if p_comps.len() > root_comps.len() {
+                    let prefix_matches = p_comps.iter().zip(root_comps.iter()).all(|(pc, rc)| {
+                        #[cfg(windows)]
+                        {
+                            pc.to_lowercase() == rc.to_lowercase()
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            pc == rc
+                        }
+                    });
+                    if prefix_matches {
+                        let rel = p_comps[root_comps.len()..].join("/");
+                        if !rel.is_empty() {
+                            stripped_rel = Some(std::path::PathBuf::from(rel));
+                        }
+                    }
                 }
             }
         }

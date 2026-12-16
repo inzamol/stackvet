@@ -82,6 +82,7 @@ impl Analyzer for PythonDependencyAnalyzer {
 
         // 1. Scan all imports in python files
         let mut imported_packages: BTreeMap<String, PackageOccurrences> = BTreeMap::new();
+        let mut local_imported_norm_names: HashSet<String> = HashSet::new();
         let mut all_string_literals: HashSet<String> = HashSet::new();
 
         for file in &py_files {
@@ -96,6 +97,13 @@ impl Analyzer for PythonDependencyAnalyzer {
                         continue;
                     }
                     let norm = normalize_package_name(root_pkg);
+                    // Exclude imports that resolve locally by their raw module name before grouping
+                    // into normalized buckets, so one local module does not suppress a distinct
+                    // missing dependency sharing the same PEP 503 normalized key.
+                    if Self::is_local_module_or_package(ctx, root_pkg) {
+                        local_imported_norm_names.insert(norm);
+                        continue;
+                    }
                     let effective_span = imp.span.map(|s| {
                         if imp.statement_line < s.start_line {
                             stackvet_core::TextSpan::new(
@@ -128,7 +136,6 @@ impl Analyzer for PythonDependencyAnalyzer {
                 continue;
             }
 
-            // Check if matches a local module, package, or PEP 420 namespace package in the repository
             if Self::is_local_module_or_package(ctx, pkg_name) {
                 continue;
             }
@@ -272,6 +279,7 @@ impl Analyzer for PythonDependencyAnalyzer {
         for declared_pkg in declared_pkgs {
             let norm_declared = normalize_package_name(declared_pkg);
             let matches_import = imported_packages.contains_key(&norm_declared)
+                || local_imported_norm_names.contains(&norm_declared)
                 || stackvet_python::stdlib::KNOWN_IMPORT_TO_PYPI
                     .iter()
                     .any(|(imp, pypis)| {
@@ -279,7 +287,9 @@ impl Analyzer for PythonDependencyAnalyzer {
                         let pypi_matches = pypis
                             .iter()
                             .any(|p| normalize_package_name(p) == norm_declared);
-                        pypi_matches && imported_packages.contains_key(&imp_norm)
+                        pypi_matches
+                            && (imported_packages.contains_key(&imp_norm)
+                                || local_imported_norm_names.contains(&imp_norm))
                     });
 
             if matches_import {
@@ -527,8 +537,9 @@ impl Analyzer for PythonDependencyAnalyzer {
             if !py_info.direct_dependencies.is_empty() {
                 let root_name = "root";
                 for (dep, constraint) in &py_info.direct_dependencies {
-                    if !py_info.workspace_packages.contains_key(dep) {
-                        cross_deps.entry(dep.clone()).or_default().push((
+                    let norm_dep = normalize_package_name(dep);
+                    if !py_info.workspace_packages.contains_key(&norm_dep) {
+                        cross_deps.entry(norm_dep).or_default().push((
                             root_name,
                             &py_info.manifest_file,
                             constraint,
@@ -539,8 +550,9 @@ impl Analyzer for PythonDependencyAnalyzer {
 
             for member in &py_info.workspace_members {
                 for (dep, constraint) in &member.dependencies {
-                    if !py_info.workspace_packages.contains_key(dep) {
-                        cross_deps.entry(dep.clone()).or_default().push((
+                    let norm_dep = normalize_package_name(dep);
+                    if !py_info.workspace_packages.contains_key(&norm_dep) {
+                        cross_deps.entry(norm_dep).or_default().push((
                             &member.name,
                             &member.manifest_path,
                             constraint,

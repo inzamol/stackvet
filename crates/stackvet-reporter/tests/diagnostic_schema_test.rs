@@ -753,3 +753,40 @@ fn test_text_and_sarif_vulnerability_status_consistency() {
 
     colored::control::unset_override();
 }
+
+#[test]
+fn test_render_html_escapes_untrusted_diagnostic_fields() {
+    let reporter = Reporter::new();
+    let diag = Diagnostic::builder("SEC<script>", Severity::Error, LanguageTarget::Python)
+        .message("<img src=x onerror=\"alert(1)\"> & 'test'")
+        .location(DiagnosticLocation::new("src/<xss>.py").with_span(TextSpan::single_line(1, 1, 5)))
+        .build();
+
+    let html = reporter.render_html(50, "F<script>", &[], &[diag], None);
+    assert!(!html.contains("<script>"));
+    assert!(!html.contains("<img src=x"));
+    assert!(!html.contains("<xss>"));
+    assert!(html.contains("&lt;script&gt;"));
+    assert!(html.contains("&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &#39;test&#39;"));
+    assert!(html.contains("src/&lt;xss&gt;.py:1"));
+}
+
+#[test]
+fn test_sarif_relativizes_nonexistent_path_when_root_is_slash() {
+    let reporter = Reporter::new();
+    let diag = Diagnostic::builder("DEP-001", Severity::Error, LanguageTarget::Python)
+        .message("Missing dep")
+        .location(DiagnosticLocation::new(
+            "/stackvet-nonexistent-review-file.py",
+        ))
+        .build();
+
+    let sarif_str = reporter
+        .render_sarif_with_root(&[diag], Some(std::path::Path::new("/")))
+        .expect("render sarif");
+    let sarif: serde_json::Value = serde_json::from_str(&sarif_str).expect("parse sarif");
+    let artifact_loc =
+        &sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"];
+    assert_eq!(artifact_loc["uri"], "stackvet-nonexistent-review-file.py");
+    assert_eq!(artifact_loc["uriBaseId"], "%SRCROOT%");
+}

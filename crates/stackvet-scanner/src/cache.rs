@@ -19,21 +19,43 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// Computes a hash for a file's content on disk.
+/// Computes a fast, deterministic hex hash for a file's content on disk using bounded streaming I/O.
 pub fn hash_file_content(path: &Path) -> Result<String> {
-    let bytes = fs::read(path)
-        .with_context(|| format!("Failed to read file for hashing: {}", path.display()))?;
-    Ok(hash_bytes(&bytes))
+    use std::io::Read;
+    let file = fs::File::open(path)
+        .with_context(|| format!("Failed to open file for hashing: {}", path.display()))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("Failed to read file for hashing: {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.write(&buf[..n]);
+        total_bytes += n as u64;
+    }
+    hasher.write_u64(total_bytes);
+    Ok(format!("{:016x}", hasher.finish()))
 }
 
 /// Normalizes a path relative to the repository root with forward slashes for cross-platform stability.
 pub fn normalize_rel_path(root: &Path, file_path: &Path) -> String {
-    let rel = if file_path.is_absolute() {
-        file_path.strip_prefix(root).unwrap_or(file_path)
+    let rel = file_path.strip_prefix(root).unwrap_or(file_path);
+    let cleaned: PathBuf = rel
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    let s = cleaned.to_string_lossy().replace('\\', "/");
+    if s.is_empty() {
+        ".".to_string()
     } else {
-        file_path
-    };
-    rel.to_string_lossy().replace('\\', "/")
+        s
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -845,5 +867,17 @@ mod tests {
         assert!(matches!(val, CacheValidationResult::Valid { .. }));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_normalize_rel_path_handles_dot_roots() {
+        assert_eq!(
+            normalize_rel_path(Path::new("."), Path::new("./src/app.py")),
+            "src/app.py"
+        );
+        assert_eq!(
+            normalize_rel_path(Path::new("."), Path::new("src/./app.py")),
+            "src/app.py"
+        );
     }
 }

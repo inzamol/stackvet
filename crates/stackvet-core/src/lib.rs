@@ -182,10 +182,34 @@ impl TextSpan {
     }
 }
 
+/// Normalizes a Python package name according to PEP 503:
+/// lowercases ASCII/Unicode characters and collapses runs of `-`, `_`, and `.` into `-`.
+pub fn normalize_python_package_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_hyphen = false;
+    for ch in name.chars() {
+        if ch == '-' || ch == '_' || ch == '.' {
+            if !prev_hyphen {
+                out.push('-');
+                prev_hyphen = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_hyphen = false;
+        }
+    }
+    out
+}
+
 /// Converts a 0-based byte offset within a UTF-8 source string to 1-based (line, column).
 /// The column is 1-based Unicode character (code point) offset on that line.
 pub fn byte_offset_to_line_col(source: &str, byte_offset: usize) -> (usize, usize) {
-    let clamped_offset = byte_offset.min(source.len());
+    let mut clamped_offset = byte_offset.min(source.len());
+    while clamped_offset > 0 && !source.is_char_boundary(clamped_offset) {
+        clamped_offset -= 1;
+    }
     let prefix = &source[..clamped_offset];
     let line = prefix.chars().filter(|&c| c == '\n').count() + 1;
     let last_newline_pos = prefix.rfind('\n').map(|idx| idx + 1).unwrap_or(0);

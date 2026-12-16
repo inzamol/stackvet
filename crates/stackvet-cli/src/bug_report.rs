@@ -455,9 +455,14 @@ pub fn generate_bug_report(
             None
         }
     } else {
-        let default_cfg = root.join(".stackvet.toml");
-        if default_cfg.is_file() {
-            fs::read_to_string(&default_cfg)
+        let stackvet_cfg = root.join("stackvet.toml");
+        let dot_stackvet_cfg = root.join(".stackvet.toml");
+        if stackvet_cfg.is_file() {
+            fs::read_to_string(&stackvet_cfg)
+                .ok()
+                .map(|s| sanitize_config_str(&s))
+        } else if dot_stackvet_cfg.is_file() {
+            fs::read_to_string(&dot_stackvet_cfg)
                 .ok()
                 .map(|s| sanitize_config_str(&s))
         } else if *config != StackvetConfig::default() {
