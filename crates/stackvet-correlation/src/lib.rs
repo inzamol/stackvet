@@ -270,13 +270,20 @@ impl CorrelationEngine {
                 })
                 .collect();
 
-            let target_manifest = syms.first().map(|d| d.location.file_path.clone());
+            let target_manifest = auto_fix
+                .as_ref()
+                .map(|f| f.file_path.clone())
+                .or_else(|| syms.first().map(|d| d.location.file_path.clone()));
+            let rule_code = syms
+                .first()
+                .map(|d| d.rule_id.0.as_str())
+                .unwrap_or("DEP-002");
             let plan = vec![
                 RemediationStep {
                     order: 1,
                     action: format!("Add '{}' to project manifest dependencies.", pkg),
                     target_file: target_manifest,
-                    command: Some("stackvet fix --rule DEP-002".to_string()),
+                    command: Some(format!("stackvet fix --rule {rule_code}")),
                 },
                 RemediationStep {
                     order: 2,
@@ -841,5 +848,40 @@ mod tests {
         );
         assert!(!fw_rc.remediation_plan.is_empty());
         assert_eq!(fw_rc.remediation_plan[0].order, 1);
+    }
+
+    #[test]
+    fn test_correlate_ndep001_uses_ndep_rule_and_manifest_target() {
+        let engine = CorrelationEngine::new();
+        let diag_ndep = Diagnostic {
+            rule_id: RuleId::new("NDEP-001"),
+            message: "Package 'zod' is imported in source code but not declared in package.json"
+                .to_string(),
+            severity: Severity::Error,
+            location: DiagnosticLocation::new(PathBuf::from("src/index.ts")),
+            explanation: "Missing node dep".to_string(),
+            suggested_remediation: "Install zod".to_string(),
+            fix: Some(stackvet_core::FixAction::new(
+                "Add zod to package.json",
+                "package.json",
+                "zod",
+            )),
+            language: LanguageTarget::Node,
+            ..Default::default()
+        };
+
+        let root_causes = engine.correlate(vec![diag_ndep]);
+        let rc = root_causes
+            .iter()
+            .find(|r| r.id == "RC-MISSING-DEP-ZOD")
+            .expect("missing dep root cause for zod");
+        assert_eq!(
+            rc.remediation_plan[0].command.as_deref(),
+            Some("stackvet fix --rule NDEP-001")
+        );
+        assert_eq!(
+            rc.remediation_plan[0].target_file.as_ref(),
+            Some(&PathBuf::from("package.json"))
+        );
     }
 }

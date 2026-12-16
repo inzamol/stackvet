@@ -8,7 +8,7 @@ use stackvet_python::{
     check_pep_constraints_compatibility, normalize_package_name, parse_python_imports,
     parse_python_string_literals, pep_version_satisfies, ConstraintCompatibility,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -82,6 +82,7 @@ impl Analyzer for PythonDependencyAnalyzer {
 
         // 1. Scan all imports in python files
         let mut imported_packages: BTreeMap<String, PackageOccurrences> = BTreeMap::new();
+        let mut raw_import_roots: HashMap<String, HashSet<String>> = HashMap::new();
         let mut all_string_literals: HashSet<String> = HashSet::new();
 
         for file in &py_files {
@@ -96,6 +97,10 @@ impl Analyzer for PythonDependencyAnalyzer {
                         continue;
                     }
                     let norm = normalize_package_name(root_pkg);
+                    raw_import_roots
+                        .entry(norm.clone())
+                        .or_default()
+                        .insert(root_pkg.to_string());
                     let effective_span = imp.span.map(|s| {
                         if imp.statement_line < s.start_line {
                             stackvet_core::TextSpan::new(
@@ -128,8 +133,14 @@ impl Analyzer for PythonDependencyAnalyzer {
                 continue;
             }
 
-            // Check if matches a local module, package, or PEP 420 namespace package in the repository
-            if Self::is_local_module_or_package(ctx, pkg_name) {
+            // Check if matches a local module, package, or PEP 420 namespace package in the repository.
+            // Check un-normalized module names (preserving `_`) as well as normalized `pkg_name`.
+            let matches_local = Self::is_local_module_or_package(ctx, pkg_name)
+                || raw_import_roots.get(pkg_name).is_some_and(|raws| {
+                    raws.iter()
+                        .any(|raw| Self::is_local_module_or_package(ctx, raw))
+                });
+            if matches_local {
                 continue;
             }
 
@@ -527,8 +538,9 @@ impl Analyzer for PythonDependencyAnalyzer {
             if !py_info.direct_dependencies.is_empty() {
                 let root_name = "root";
                 for (dep, constraint) in &py_info.direct_dependencies {
-                    if !py_info.workspace_packages.contains_key(dep) {
-                        cross_deps.entry(dep.clone()).or_default().push((
+                    let norm_dep = normalize_package_name(dep);
+                    if !py_info.workspace_packages.contains_key(&norm_dep) {
+                        cross_deps.entry(norm_dep).or_default().push((
                             root_name,
                             &py_info.manifest_file,
                             constraint,
@@ -539,8 +551,9 @@ impl Analyzer for PythonDependencyAnalyzer {
 
             for member in &py_info.workspace_members {
                 for (dep, constraint) in &member.dependencies {
-                    if !py_info.workspace_packages.contains_key(dep) {
-                        cross_deps.entry(dep.clone()).or_default().push((
+                    let norm_dep = normalize_package_name(dep);
+                    if !py_info.workspace_packages.contains_key(&norm_dep) {
+                        cross_deps.entry(norm_dep).or_default().push((
                             &member.name,
                             &member.manifest_path,
                             constraint,

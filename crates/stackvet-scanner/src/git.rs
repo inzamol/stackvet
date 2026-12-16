@@ -161,9 +161,8 @@ pub fn parse_unified_diff_hunks(
                 } else {
                     raw
                 };
-                let target = root.join(rel);
-                if is_within_repo_boundary(&target, root) {
-                    current_file = Some(target);
+                if is_within_repo_boundary(Path::new(rel), root) {
+                    current_file = Some(root.join(rel));
                 } else {
                     tracing::warn!("Diff targets path escaping repository boundary: {}", raw);
                     current_file = None;
@@ -302,30 +301,86 @@ pub fn collect_git_diff(
     })
 }
 
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut norm = PathBuf::new();
+    let mut normal_depth: usize = 0;
+    let mut has_root = false;
+
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                norm.push(p.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                has_root = true;
+                norm.push(comp.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normal_depth > 0 {
+                    norm.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    norm.push(comp.as_os_str());
+                }
+            }
+            std::path::Component::Normal(c) => {
+                norm.push(c);
+                normal_depth += 1;
+            }
+        }
+    }
+    norm
+}
+
 /// Validates that a file path is safely contained within the repository root boundary,
 /// protecting against path traversal attempts (e.g. `../../etc/passwd` or outside absolute paths).
 pub fn is_within_repo_boundary(candidate: &Path, root: &Path) -> bool {
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let full = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
         root.join(candidate)
     };
-    if let Ok(canon_full) = full.canonicalize() {
-        canon_full.starts_with(&canonical_root)
-    } else {
-        // For non-existent / deleted paths, resolve lexical components
-        let mut norm = PathBuf::new();
-        for comp in full.components() {
-            match comp {
-                std::path::Component::ParentDir => {
-                    norm.pop();
-                }
-                std::path::Component::CurDir => {}
-                c => norm.push(c),
-            }
+
+    if let Ok(canonical_root) = root.canonicalize() {
+        if let Ok(canon_full) = full.canonicalize() {
+            return canon_full.starts_with(&canonical_root);
         }
-        norm.starts_with(&canonical_root) || norm.starts_with(root)
+        // For deleted/non-existent paths, anchor the nearest existing ancestor
+        // (detecting symlinked parent directories escaping root), then normalize tail.
+        let mut cur = full.as_path();
+        let mut tail_parts: Vec<&std::ffi::OsStr> = Vec::new();
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                tail_parts.push(name);
+            }
+            if !parent.as_os_str().is_empty() {
+                if let Ok(canon_parent) = parent.canonicalize() {
+                    if !canon_parent.starts_with(&canonical_root) {
+                        return false;
+                    }
+                    let mut anchored = canon_parent;
+                    for part in tail_parts.iter().rev() {
+                        anchored.push(part);
+                    }
+                    let resolved = lexical_normalize(&anchored);
+                    return resolved.starts_with(&canonical_root);
+                }
+            }
+            cur = parent;
+        }
+    }
+
+    let norm_root = lexical_normalize(root);
+    let norm_full = lexical_normalize(&full);
+    if norm_root.as_os_str().is_empty() {
+        !norm_full.is_absolute()
+            && !matches!(
+                norm_full.components().next(),
+                Some(std::path::Component::ParentDir)
+            )
+    } else {
+        norm_full.starts_with(&norm_root)
     }
 }
 
@@ -336,9 +391,8 @@ pub fn parse_explicit_files(files_arg: &str, root: &Path) -> Vec<ChangedFile> {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .filter_map(|s| {
-            let path = root.join(s);
-            if is_within_repo_boundary(&path, root) {
-                Some(ChangedFile::new(path, FileDiffKind::Modified))
+            if is_within_repo_boundary(Path::new(s), root) {
+                Some(ChangedFile::new(root.join(s), FileDiffKind::Modified))
             } else {
                 tracing::warn!("Rejecting path outside repository boundary: {}", s);
                 None
@@ -399,8 +453,11 @@ impl PrAnalysisResult {
         for d in head_diagnostics {
             let fp = stackvet_core::BaselineData::compute_fingerprint(d);
 
-            // A diagnostic is "new" only if the base revision did not report it.
-            if !base_fingerprints.contains(&fp) {
+            // A diagnostic is "new" only if the base revision did not report it,
+            // and (when changed_files is non-empty) it falls inside the PR's changed files/hunks.
+            let in_pr_scope =
+                changed_files.is_empty() || diagnostic_matches_changed_files(d, &changed_files);
+            if !base_fingerprints.contains(&fp) && in_pr_scope {
                 new_diagnostics.push(d.clone());
             } else {
                 existing_diagnostics.push(d.clone());
@@ -514,10 +571,10 @@ impl PrAnalysisResult {
                 };
                 md.push_str(&format!(
                     "| `{}` | **{}** | `{}` | {} |\n",
-                    d.rule_id.0,
-                    d.severity.as_str(),
-                    loc,
-                    d.message
+                    escape_markdown_table_cell(&d.rule_id.0),
+                    escape_markdown_table_cell(d.severity.as_str()),
+                    escape_markdown_table_cell(&loc),
+                    escape_markdown_table_cell(&d.message)
                 ));
             }
             md.push('\n');
@@ -560,6 +617,50 @@ impl PrAnalysisResult {
         }
         annotations
     }
+}
+
+fn escape_markdown_table_cell(s: &str) -> String {
+    s.replace('|', "\\|")
+        .replace("\r\n", "<br>")
+        .replace(['\n', '\r'], "<br>")
+}
+
+fn normalize_comparable_path(path: &Path) -> (bool, String) {
+    let clean = lexical_normalize(path)
+        .to_string_lossy()
+        .replace(r"\\?\", "")
+        .replace('\\', "/");
+    (path.is_absolute(), clean)
+}
+
+fn paths_match_pr_file(diag_path: &Path, changed_path: &Path) -> bool {
+    let (d_abs, d_str) = normalize_comparable_path(diag_path);
+    let (c_abs, c_str) = normalize_comparable_path(changed_path);
+    if d_str == c_str {
+        return true;
+    }
+    if !d_abs && c_abs {
+        return c_str.ends_with(&format!("/{d_str}"));
+    }
+    if d_abs && !c_abs {
+        return d_str.ends_with(&format!("/{c_str}"));
+    }
+    false
+}
+
+fn diagnostic_matches_changed_files(d: &Diagnostic, changed_files: &[ChangedFile]) -> bool {
+    changed_files.iter().any(|cf| {
+        if !paths_match_pr_file(&d.location.file_path, &cf.path) {
+            return false;
+        }
+        if cf.changed_lines.is_empty() {
+            return true;
+        }
+        match &d.location.span {
+            Some(span) => (span.start_line..=span.end_line).any(|line| cf.touches_line(line)),
+            None => true,
+        }
+    })
 }
 
 fn escape_workflow_property(s: &str) -> String {
@@ -728,5 +829,21 @@ mod tests {
         let files = parse_unified_diff_hunks(malicious_diff, root);
         assert_eq!(files.len(), 1);
         assert!(files.contains_key(&root.join("src/app.py")));
+    }
+
+    #[test]
+    fn test_is_within_repo_boundary_relative_and_symlink_escape() {
+        assert!(!is_within_repo_boundary(
+            Path::new("../../test_repo/evil.py"),
+            Path::new("test_repo")
+        ));
+        assert!(is_within_repo_boundary(
+            Path::new("./src/new.py"),
+            Path::new(".")
+        ));
+        assert!(!is_within_repo_boundary(
+            Path::new("../outside.py"),
+            Path::new(".")
+        ));
     }
 }

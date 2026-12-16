@@ -239,8 +239,8 @@ impl Analyzer for ImportsArchAnalyzer {
                                 parse_python_imports_with_diagnostics(&content, file);
                             file_diags.extend(syn_diags);
                             for imp in imports {
-                                // Check PEP 594: IMP-004
-                                if is_pep594_removed(&imp.module) {
+                                // Check PEP 594: IMP-004 (applies only to non-relative stdlib imports)
+                                if !imp.is_relative && is_pep594_removed(&imp.module) {
                                     let loc = make_import_location(
                                         file,
                                         imp.span.as_ref(),

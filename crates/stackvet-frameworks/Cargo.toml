@@ -9,5 +9,8 @@ stackvet-python = { path = "../stackvet-python" }
 stackvet-node = { path = "../stackvet-node" }
 ruff_python_parser = { workspace = true }
 ruff_python_ast = { workspace = true }
+oxc_parser = { workspace = true }
 oxc_ast = { workspace = true }
+oxc_allocator = { workspace = true }
+oxc_span = { workspace = true }
 anyhow = { workspace = true }

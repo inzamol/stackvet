@@ -679,6 +679,8 @@ fn collect_diagnostics_incremental(
         config_bytes.push(b'\0');
         config_bytes.extend_from_slice(ign.as_bytes());
     }
+    config_bytes.push(b'\0');
+    config_bytes.push(u8::from(offline));
     let config_hash = hash_bytes(&config_bytes);
 
     let validation = cache_mgr.validate_project_context(ctx, &config_hash);
@@ -766,28 +768,55 @@ fn collect_diagnostics_incremental(
             sub_ctx.source_files = reanalyze_files.clone();
             let fresh_fw_diags = run_all_framework_analyzers(&sub_ctx)?;
 
-            let mut fresh_fw_by_file: HashMap<PathBuf, Vec<stackvet_core::Diagnostic>> =
+            let mut fresh_fw_by_file: HashMap<String, Vec<stackvet_core::Diagnostic>> =
                 HashMap::new();
             for d in &fresh_fw_diags {
-                let key = if d.location.file_path.is_absolute() {
-                    d.location.file_path.clone()
-                } else {
-                    root.join(&d.location.file_path)
-                };
-                fresh_fw_by_file.entry(key).or_default().push(d.clone());
+                let rel_key = normalize_rel_path(root, &d.location.file_path);
+                fresh_fw_by_file.entry(rel_key).or_default().push(d.clone());
             }
 
             all_diags.extend(fresh_fw_diags);
 
-            // Replace cached project diagnostics unconditionally with fresh results (Issue #60)
+            let reanalyze_rel_set: HashSet<String> = reanalyze_files
+                .iter()
+                .map(|p| normalize_rel_path(root, p))
+                .collect();
+            let deleted_rel_set: HashSet<String> = changes
+                .deleted_files
+                .iter()
+                .map(|p| normalize_rel_path(root, p))
+                .collect();
+
+            // Preserve any unmapped framework diagnostics from unchanged files stored in project_diagnostics
+            let preserved_unmapped_fw: Vec<stackvet_core::Diagnostic> = cached_data
+                .project_diagnostics
+                .iter()
+                .filter(|d| {
+                    let is_fw = matches!(
+                        d.rule_id.0.split('-').next(),
+                        Some("FAP" | "SQL" | "DJG" | "CEL" | "RCT" | "NXT")
+                    );
+                    if !is_fw {
+                        return false;
+                    }
+                    let rel = normalize_rel_path(root, &d.location.file_path);
+                    !reanalyze_rel_set.contains(&rel) && !deleted_rel_set.contains(&rel)
+                })
+                .cloned()
+                .collect();
+            all_diags.extend(preserved_unmapped_fw.iter().cloned());
+
+            // Replace cached project diagnostics with fresh results + preserved/unmapped framework diagnostics
             cached_data.project_diagnostics = fresh_project_diags.clone();
+            cached_data
+                .project_diagnostics
+                .extend(preserved_unmapped_fw);
             cached_data.vulnerability_check = vuln_summary.clone();
             all_diags.extend(fresh_project_diags);
 
             // Remove deleted files from cache
-            for del in &changes.deleted_files {
-                let rel = normalize_rel_path(root, del);
-                cached_data.files.remove(&rel);
+            for rel in &deleted_rel_set {
+                cached_data.files.remove(rel);
             }
 
             // Update cache entries for reanalyzed files with their framework diagnostics
@@ -802,10 +831,7 @@ fn collect_diagnostics_incremental(
                         .map(|d| d.as_nanos())
                         .unwrap_or(0);
                     let content_hash = hash_file_content(p).unwrap_or_default();
-                    let diags = fresh_fw_by_file
-                        .remove(p)
-                        .or_else(|| fresh_fw_by_file.remove(&root.join(p)))
-                        .unwrap_or_default();
+                    let diags = fresh_fw_by_file.remove(&rel).unwrap_or_default();
 
                     cached_data.files.insert(
                         rel,
@@ -817,6 +843,10 @@ fn collect_diagnostics_incremental(
                         },
                     );
                 }
+            }
+
+            for rem in fresh_fw_by_file.into_values() {
+                cached_data.project_diagnostics.extend(rem);
             }
 
             for d in &ctx.dockerfiles {
@@ -885,14 +915,10 @@ fn collect_diagnostics_incremental(
                 }
             }
 
-            let mut fw_by_file: HashMap<PathBuf, Vec<stackvet_core::Diagnostic>> = HashMap::new();
+            let mut fw_by_file: HashMap<String, Vec<stackvet_core::Diagnostic>> = HashMap::new();
             for d in &fw_diags {
-                let key = if d.location.file_path.is_absolute() {
-                    d.location.file_path.clone()
-                } else {
-                    root.join(&d.location.file_path)
-                };
-                fw_by_file.entry(key).or_default().push(d.clone());
+                let rel_key = normalize_rel_path(root, &d.location.file_path);
+                fw_by_file.entry(rel_key).or_default().push(d.clone());
             }
 
             for p in &ctx.source_files {
@@ -906,10 +932,7 @@ fn collect_diagnostics_incremental(
                         .map(|d| d.as_nanos())
                         .unwrap_or(0);
                     let content_hash = hash_file_content(p).unwrap_or_default();
-                    let diags = fw_by_file
-                        .remove(p)
-                        .or_else(|| fw_by_file.remove(&root.join(p)))
-                        .unwrap_or_default();
+                    let diags = fw_by_file.remove(&rel).unwrap_or_default();
 
                     new_cache.files.insert(
                         rel,
@@ -1501,13 +1524,15 @@ async fn main() -> Result<()> {
     };
 
     // Load project configuration (explicit path or discovered in project directory)
-    let config = if let Some(cfg_path) = &cli.config {
-        let p = if cfg_path.is_absolute() {
+    let resolved_config_path = cli.config.as_ref().map(|cfg_path| {
+        if cfg_path.is_absolute() {
             cfg_path.clone()
         } else {
             project_root.join(cfg_path)
-        };
-        match StackvetConfig::from_file(&p) {
+        }
+    });
+    let config = if let Some(ref p) = resolved_config_path {
+        match StackvetConfig::from_file(p) {
             Ok(cfg) => cfg,
             Err(ConfigError::NotFound(path_str)) => {
                 eprintln!(
@@ -2270,14 +2295,14 @@ async fn main() -> Result<()> {
             let engine = RemediationEngine::new();
 
             if *rollback {
-                if !engine.has_rollback_session(&root) {
+                if !engine.has_rollback_session(&project_root) {
                     println!(
                         "{}",
                         "No active rollback session found in target directory.".yellow()
                     );
                     return Ok(());
                 }
-                let restored = engine.rollback_session(&root)?;
+                let restored = engine.rollback_session(&project_root)?;
                 println!(
                     "{}",
                     format!("Successfully rolled back {} file(s):", restored.len())
@@ -2344,7 +2369,7 @@ async fn main() -> Result<()> {
 
             let report = engine.apply_fixes_transactional_with_diagnostics(
                 &fixable,
-                Some(&root),
+                Some(&project_root),
                 Some(&diagnostics),
             )?;
             for fix in &fixable {
@@ -2386,7 +2411,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Verify { .. }) => {
             let engine = RemediationEngine::new();
-            if !engine.has_rollback_session(&root) {
+            if !engine.has_rollback_session(&project_root) {
                 println!(
                     "{}",
                     "No active rollback session found. Running full project diagnostic verification..."
@@ -2414,7 +2439,7 @@ async fn main() -> Result<()> {
                 }
             }
 
-            let snapshot = engine.read_rollback_snapshot(&root)?;
+            let snapshot = engine.read_rollback_snapshot(&project_root)?;
             println!(
                 "{}",
                 format!(
@@ -2505,14 +2530,8 @@ async fn main() -> Result<()> {
                 BaselineAction::Record { output, .. } => {
                     let baseline_file = if output.is_absolute() {
                         output.clone()
-                    } else if output
-                        .parent()
-                        .map(|p| p.as_os_str().is_empty())
-                        .unwrap_or(true)
-                    {
-                        project_root.join(output)
                     } else {
-                        output.clone()
+                        project_root.join(output)
                     };
                     let baseline_data = BaselineData::from_diagnostics(&diagnostics);
                     if let Err(e) = baseline_data.save_to_file(&baseline_file) {
@@ -2699,9 +2718,9 @@ async fn main() -> Result<()> {
                 let p = if diff_path.is_absolute() {
                     diff_path.clone()
                 } else {
-                    root.join(diff_path)
+                    project_root.join(diff_path)
                 };
-                match parse_patch_file(&p, &root) {
+                match parse_patch_file(&p, &project_root) {
                     Ok(f) => f,
                     Err(e) => {
                         eprintln!(
@@ -2714,9 +2733,9 @@ async fn main() -> Result<()> {
                     }
                 }
             } else if let Some(files_str) = files {
-                parse_explicit_files(files_str, &root)
+                parse_explicit_files(files_str, &project_root)
             } else {
-                match collect_git_diff(&root, base.as_deref(), Some(head)) {
+                match collect_git_diff(&project_root, base.as_deref(), Some(head)) {
                     Ok(summary) => summary.changed_files,
                     Err(e) => {
                         eprintln!("{}", format!("Git diff detection failed: {e}").red().bold());
@@ -2729,7 +2748,7 @@ async fn main() -> Result<()> {
                 let baseline_path = if b_file.is_absolute() {
                     b_file.clone()
                 } else {
-                    root.join(b_file)
+                    project_root.join(b_file)
                 };
                 if !baseline_path.is_file() {
                     eprintln!(
@@ -2773,9 +2792,9 @@ async fn main() -> Result<()> {
                         ExitCode::ExecutionError.exit();
                     }
                 }
-            } else if root.join(".stackvet-baseline.json").is_file() {
+            } else if project_root.join(".stackvet-baseline.json").is_file() {
                 if let Ok(bdata) =
-                    BaselineData::load_from_file(&root.join(".stackvet-baseline.json"))
+                    BaselineData::load_from_file(&project_root.join(".stackvet-baseline.json"))
                 {
                     bdata
                         .issues
@@ -2845,7 +2864,7 @@ async fn main() -> Result<()> {
                 }
             } else if *sarif {
                 let sarif_str = reporter
-                    .render_sarif_with_root(&pr_result.new_diagnostics, Some(&root))
+                    .render_sarif_with_root(&pr_result.new_diagnostics, Some(&project_root))
                     .unwrap_or_else(|_| "{}".to_string());
                 if let Some(out_file) = output {
                     if let Err(e) = fs::write(out_file, &sarif_str) {
@@ -2889,7 +2908,7 @@ async fn main() -> Result<()> {
                 &ctx,
                 &config,
                 &diagnostics,
-                cli.config.as_deref(),
+                resolved_config_path.as_deref(),
             )?;
             if *json {
                 let json_str = serde_json::to_string_pretty(&report)?;

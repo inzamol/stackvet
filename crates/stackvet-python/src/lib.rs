@@ -202,9 +202,9 @@ pub fn parse_python_string_literals(content: &str) -> std::collections::HashSet<
     visitor.literals
 }
 
-/// Normalizes Python package names (PEP 503: lowercase, hyphens/underscores normalized)
+/// Normalizes Python package names according to PEP 503 (lowercase, `[-_.]+` collapsed to `-`).
 pub fn normalize_package_name(name: &str) -> String {
-    name.to_lowercase().replace('_', "-")
+    stackvet_core::normalize_python_package_name(name)
 }
 
 /// Parses requirement spec like "requests>=2.28.0", "fastapi[all]~=0.100.0", "pytest"

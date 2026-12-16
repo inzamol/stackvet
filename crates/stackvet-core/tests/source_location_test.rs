@@ -170,3 +170,28 @@ fn test_diagnostic_builder_with_related_locations() {
         "src/second.py:20"
     );
 }
+
+#[test]
+fn test_byte_offset_to_line_col_clamps_unaligned_utf8_offset() {
+    let source = "🚀 hello\n";
+    // Rocket emoji spans bytes 0..4; byte offsets 1, 2, 3 are mid-codepoint
+    for mid in 1..4 {
+        assert_eq!(byte_offset_to_line_col(source, mid), (1, 1));
+    }
+    assert_eq!(byte_offset_to_line_col(source, 4), (1, 2));
+}
+
+#[test]
+fn test_pep503_python_package_normalization() {
+    use stackvet_core::normalize_python_package_name;
+    assert_eq!(
+        normalize_python_package_name("zope.interface"),
+        "zope-interface"
+    );
+    assert_eq!(normalize_python_package_name("foo__bar"), "foo-bar");
+    assert_eq!(normalize_python_package_name("My_.Pkg"), "my-pkg");
+    assert_eq!(
+        normalize_python_package_name("Typing_Extensions"),
+        "typing-extensions"
+    );
+}

@@ -264,7 +264,7 @@ impl VulnCacheManager {
 
 pub fn normalize_pkg_name(pkg: &str, ecosystem: &str) -> String {
     if ecosystem.eq_ignore_ascii_case("pypi") || ecosystem.eq_ignore_ascii_case("python") {
-        pkg.replace('_', "-").to_lowercase()
+        stackvet_python::normalize_package_name(pkg)
     } else {
         pkg.to_lowercase()
     }
