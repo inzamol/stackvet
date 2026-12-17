@@ -546,7 +546,8 @@ pub fn check_pep_constraints_compatibility(
         };
     }
 
-    // PEP 508 direct URL references (`@ https://...`): differing URLs conflict, mixed URL/range cannot recommend a URL
+    // PEP 508 direct URL references (`@ https://...`): differing URLs conflict;
+    // when mixed with version ranges, still verify the version-only subset for conflicts.
     let direct_urls: Vec<(&str, &str)> = non_wildcards
         .iter()
         .filter(|(_, c)| c.starts_with('@'))
@@ -563,6 +564,23 @@ pub fn check_pep_constraints_compatibility(
                 reason: "Members declare conflicting direct URL package references.".to_string(),
             };
         }
+        let version_only: Vec<(&str, &str)> = non_wildcards
+            .iter()
+            .filter(|(_, c)| !c.starts_with('@'))
+            .map(|(m, c)| (*m, c.as_str()))
+            .collect();
+        if version_only.len() >= 2 {
+            if let ConstraintCompatibility::Incompatible {
+                conflicting_members,
+                reason,
+            } = check_pep_constraints_compatibility(&version_only)
+            {
+                return ConstraintCompatibility::Incompatible {
+                    conflicting_members,
+                    reason,
+                };
+            }
+        }
         return ConstraintCompatibility::Compatible {
             suggested_resolution: None,
         };
@@ -572,8 +590,10 @@ pub fn check_pep_constraints_compatibility(
     let mut all_candidates: Vec<String> = vec!["0.0.0".to_string()];
     for (_, c) in &non_wildcards {
         for part in c.split(',') {
-            let clean_part = part
+            let full_target = part
                 .trim_start_matches(|ch: char| !ch.is_ascii_digit())
+                .trim();
+            let clean_part = full_target
                 .trim_end_matches(|ch: char| !ch.is_ascii_digit())
                 .trim();
             if !clean_part.is_empty() && !all_candidates.contains(&clean_part.to_string()) {
@@ -666,6 +686,10 @@ pub fn check_pep_constraints_compatibility(
                         }
                     }
                 }
+            }
+            // Preserve full target string (including `+local` labels and pre-release suffixes) as a candidate
+            if !full_target.is_empty() && !all_candidates.contains(&full_target.to_string()) {
+                all_candidates.push(full_target.to_string());
             }
         }
     }
@@ -1066,6 +1090,24 @@ develop = true
         assert!(matches!(
             check_pep_constraints_compatibility(&url_conflict),
             ConstraintCompatibility::Incompatible { .. }
+        ));
+
+        // Mixed direct URL + conflicting version ranges must still flag version conflicts
+        let mixed_conflict = [
+            ("api", ">=2.0.0"),
+            ("worker", "<2.0.0"),
+            ("web", "@ https://example.com/pkg.whl"),
+        ];
+        assert!(matches!(
+            check_pep_constraints_compatibility(&mixed_conflict),
+            ConstraintCompatibility::Incompatible { .. }
+        ));
+
+        // Local label pin in one member + looser lower bound in another must stay compatible
+        let local_label_compat = [("api", "==1.0+cpu"), ("worker", ">=1.0")];
+        assert!(matches!(
+            check_pep_constraints_compatibility(&local_label_compat),
+            ConstraintCompatibility::Compatible { .. }
         ));
     }
 }

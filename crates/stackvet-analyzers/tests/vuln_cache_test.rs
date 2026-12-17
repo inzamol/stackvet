@@ -983,5 +983,64 @@ fn test_security_analyzer_skips_unpinned_ranges_without_lockfile_and_audits_exac
     assert_eq!(diags.len(), 1);
     assert_eq!(diags[0].rule_id.0, "DEP-006");
     assert!(diags[0].message.contains("urllib3==1.26.4"));
-    assert_eq!(summary.unwrap().vulnerabilities_found, Some(1));
+    let sum = summary.unwrap();
+    assert_eq!(sum.vulnerabilities_found, Some(1));
+    assert_eq!(
+        sum.status,
+        stackvet_core::VulnerabilityCheckStatus::CompletedWithWarnings
+    );
+    assert!(sum.message.contains("1 unpinned dependency(ies) skipped"));
+}
+
+#[test]
+fn test_security_analyzer_partial_coverage_when_pinned_clean_and_other_unpinned() {
+    let dir = temp_test_dir("partial_clean_plus_unpinned");
+    let manifest_file = dir.join("pyproject.toml");
+    fs::write(&manifest_file, "[project]\nname = \"dummy\"\n").unwrap();
+
+    let mut py_info = PythonProjectInfo {
+        manifest_file: manifest_file.clone(),
+        ..Default::default()
+    };
+    py_info
+        .direct_dependencies
+        .insert("requests".to_string(), ">=2.28.0".to_string());
+    py_info
+        .direct_dependencies
+        .insert("urllib3".to_string(), "==2.2.0".to_string());
+
+    let mut ctx = ProjectContext::new(dir.clone());
+    ctx.manifest_files.push(manifest_file);
+    ctx.python = Some(py_info);
+
+    let cache_path = dir.join("vulnerabilities.json");
+    let mgr = VulnCacheManager::with_custom_path(cache_path.clone());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cache = VulnDatabaseCache {
+        schema_version: "1.0.0".to_string(),
+        source: "osv.dev".to_string(),
+        last_updated: now,
+        ttl_seconds: 604800,
+        entries: vec![VulnCacheEntry {
+            package: "urllib3".to_string(),
+            ecosystem: "PyPI".to_string(),
+            version: "2.2.0".to_string(),
+            vulnerabilities: vec![],
+        }],
+    };
+    mgr.save_cache(&cache).unwrap();
+
+    let analyzer = SecurityAnalyzer::with_cache_path(true, false, cache_path);
+    let (diags, summary) = analyzer.scan_with_status(&ctx).expect("scan succeeds");
+    assert!(diags.is_empty());
+    let sum = summary.unwrap();
+    assert_eq!(
+        sum.status,
+        stackvet_core::VulnerabilityCheckStatus::CompletedWithWarnings
+    );
+    assert!(sum.message.contains("partial coverage"));
+    assert!(sum.message.contains("1 unpinned dependency(ies) skipped"));
 }

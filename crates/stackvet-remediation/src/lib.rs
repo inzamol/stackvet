@@ -8,7 +8,10 @@ use toml_edit::{Array, DocumentMut, Item, Value};
 pub const ROLLBACK_FILENAME: &str = ".stackvet-rollback.json";
 pub const ROLLBACK_DIR: &str = ".stackvet/rollbacks";
 const LATEST_ROLLBACK_FILENAME: &str = "latest.json";
-const PENDING_ROLLBACK_FILENAME: &str = "pending.json";
+const PENDING_ROLLBACK_PREFIX: &str = "pending-";
+const LEGACY_PENDING_ROLLBACK_FILENAME: &str = "pending.json";
+
+static REMEDIATION_TX_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Copy)]
 enum WriteSecurityMode {
@@ -16,10 +19,26 @@ enum WriteSecurityMode {
     OwnerOnly,
 }
 
+fn sync_dir_durable(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)
+            .with_context(|| format!("Failed to open directory {} for sync", dir.display()))?
+            .sync_all()
+            .with_context(|| format!("Failed to sync directory {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 fn ensure_dir_with_permissions(dir: &Path, owner_only: bool) -> Result<()> {
     if !dir.exists() {
         fs::create_dir_all(dir)
             .with_context(|| format!("Failed to create directory {}", dir.display()))?;
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = sync_dir_durable(parent);
+        }
     }
     #[cfg(unix)]
     if owner_only {
@@ -92,10 +111,7 @@ fn atomic_write_file(path: &Path, content: &str, mode: WriteSecurityMode) -> Res
                 path.display()
             )
         })?;
-        #[cfg(unix)]
-        if let Ok(dir_f) = fs::File::open(parent) {
-            let _ = dir_f.sync_all();
-        }
+        sync_dir_durable(parent)?;
         Ok(())
     })() {
         let _ = fs::remove_file(&tmp_path);
@@ -141,6 +157,7 @@ pub fn add_dependency_to_pyproject(content: &str, package: &str, version: &str) 
         format!("{}>={}", package, version)
     };
 
+    let has_project_table = doc.get("project").and_then(Item::as_table).is_some();
     let has_project_deps = doc
         .get("project")
         .and_then(Item::as_table)
@@ -152,9 +169,22 @@ pub fn add_dependency_to_pyproject(content: &str, package: &str, version: &str) 
         .and_then(|t| t.get("poetry"))
         .and_then(Item::as_table)
         .is_some();
+    let has_poetry_deps = doc
+        .get("tool")
+        .and_then(Item::as_table)
+        .and_then(|t| t.get("poetry"))
+        .and_then(Item::as_table)
+        .and_then(|p| p.get("dependencies"))
+        .is_some();
+    let is_poetry_backend = doc
+        .get("build-system")
+        .and_then(Item::as_table)
+        .and_then(|bs| bs.get("build-backend"))
+        .and_then(Item::as_str)
+        .is_some_and(|b| b.to_ascii_lowercase().contains("poetry"));
 
-    let target_project = has_project_deps
-        || (!has_poetry_table && doc.get("project").and_then(Item::as_table).is_some());
+    let target_project =
+        has_project_deps || (has_project_table && !has_poetry_deps && !is_poetry_backend);
 
     if target_project {
         let already_in_project = doc
@@ -1293,8 +1323,19 @@ impl RemediationEngine {
             });
         }
 
-        // Phase 2: Serialize recovery snapshot & persist pending journal BEFORE modifying any target.
+        // Phase 2: Serialize recovery snapshot & persist unique pending journal BEFORE modifying targets.
+        let _tx_guard = REMEDIATION_TX_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = project_root.unwrap_or_else(|| Path::new("."));
+        let rollbacks_dir = root.join(ROLLBACK_DIR);
+        if let Some(existing_pending) = Self::find_pending_journal(&rollbacks_dir) {
+            anyhow::bail!(
+                "Interrupted remediation transaction found at {}. Run 'stackvet fix --rollback' before applying new fixes.",
+                existing_pending.display()
+            );
+        }
+
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
@@ -1308,7 +1349,6 @@ impl RemediationEngine {
         let json = serde_json::to_string_pretty(&snapshot)
             .context("Failed to serialize rollback snapshot before applying edits")?;
 
-        let rollbacks_dir = root.join(ROLLBACK_DIR);
         ensure_dir_with_permissions(&rollbacks_dir, true).with_context(|| {
             format!(
                 "Failed to prepare rollback directory {}",
@@ -1321,13 +1361,27 @@ impl RemediationEngine {
             std::process::id(),
             now.subsec_nanos()
         ));
-        let pending_path = rollbacks_dir.join(PENDING_ROLLBACK_FILENAME);
+        let pending_path = rollbacks_dir.join(format!(
+            "{}{}-{}-{}.json",
+            PENDING_ROLLBACK_PREFIX,
+            now.as_secs(),
+            std::process::id(),
+            now.subsec_nanos()
+        ));
         let latest_path = rollbacks_dir.join(LATEST_ROLLBACK_FILENAME);
         atomic_write_file(&pending_path, &json, WriteSecurityMode::OwnerOnly)?;
 
-        let revert_written = |written: Vec<(PathBuf, String)>| -> Vec<String> {
+        let revert_written = |written: Vec<(PathBuf, String, String)>| -> Vec<String> {
             let mut failed = Vec::new();
-            for (prev_path, prev_orig) in written {
+            for (prev_path, prev_orig, written_content) in written {
+                let current_disk = fs::read_to_string(&prev_path);
+                if current_disk.as_deref().ok() != Some(written_content.as_str()) {
+                    failed.push(format!(
+                        "{} (target modified externally after write)",
+                        prev_path.display()
+                    ));
+                    continue;
+                }
                 if let Err(e) =
                     atomic_write_file(&prev_path, &prev_orig, WriteSecurityMode::PreserveTarget)
                 {
@@ -1339,7 +1393,7 @@ impl RemediationEngine {
 
         // Phase 3: Atomic Disk Writes with Rollback & explicit partial-recovery reporting
         let mut modified_files = Vec::new();
-        let mut written_so_far: Vec<(PathBuf, String)> = Vec::new();
+        let mut written_so_far: Vec<(PathBuf, String, String)> = Vec::new();
 
         for (path, orig_content, new_content) in modified_targets {
             // Re-verify target has not changed concurrently since staging
@@ -1371,7 +1425,7 @@ impl RemediationEngine {
                 }
             }
 
-            written_so_far.push((path.clone(), orig_content));
+            written_so_far.push((path.clone(), orig_content, new_content));
             modified_files.push(path);
         }
 
@@ -1398,6 +1452,7 @@ impl RemediationEngine {
                 pending_path.display()
             );
         }
+        sync_dir_durable(&rollbacks_dir)?;
 
         Ok(RemediationReport {
             applied_count: modified_files.len(),
@@ -1406,10 +1461,31 @@ impl RemediationEngine {
         })
     }
 
+    fn find_pending_journal(rollbacks_dir: &Path) -> Option<PathBuf> {
+        let legacy_pending = rollbacks_dir.join(LEGACY_PENDING_ROLLBACK_FILENAME);
+        if legacy_pending.is_file() {
+            return Some(legacy_pending);
+        }
+        let entries = fs::read_dir(rollbacks_dir).ok()?;
+        let mut pending: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                        n.starts_with(PENDING_ROLLBACK_PREFIX) && n.ends_with(".json")
+                    })
+            })
+            .collect();
+        pending.sort();
+        pending.into_iter().next()
+    }
+
     fn active_rollback_path(project_root: &Path) -> Option<PathBuf> {
-        let latest = project_root
-            .join(ROLLBACK_DIR)
-            .join(LATEST_ROLLBACK_FILENAME);
+        let rollbacks_dir = project_root.join(ROLLBACK_DIR);
+        if let Some(pending) = Self::find_pending_journal(&rollbacks_dir) {
+            return Some(pending);
+        }
+        let latest = rollbacks_dir.join(LATEST_ROLLBACK_FILENAME);
         if latest.is_file() {
             return Some(latest);
         }
@@ -1445,13 +1521,43 @@ impl RemediationEngine {
         Ok(snapshot)
     }
 
-    /// Reverts files changed in the last remediation session
+    /// Reverts files changed in the last remediation session (including interrupted pending journals)
     pub fn rollback_session(&self, project_root: &Path) -> Result<Vec<PathBuf>> {
-        let snapshot = self.read_rollback_snapshot(project_root)?;
+        let _tx_guard = REMEDIATION_TX_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let snapshot_path = Self::active_rollback_path(project_root).with_context(|| {
+            format!(
+                "No active rollback session found in {}",
+                project_root.display()
+            )
+        })?;
+        let content = fs::read_to_string(&snapshot_path).with_context(|| {
+            format!(
+                "Failed to read rollback snapshot from {}",
+                snapshot_path.display()
+            )
+        })?;
+        let snapshot: RollbackSnapshot =
+            serde_json::from_str(&content).context("Failed to parse rollback snapshot JSON")?;
+
+        let is_pending = snapshot_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| {
+                n.starts_with(PENDING_ROLLBACK_PREFIX) || n == LEGACY_PENDING_ROLLBACK_FILENAME
+            });
 
         let mut restored = Vec::new();
         for backup in snapshot.backups {
             validate_regular_non_symlink_target(&backup.path)?;
+            if is_pending {
+                if let Ok(cur) = fs::read_to_string(&backup.path) {
+                    if cur == backup.original_content {
+                        continue;
+                    }
+                }
+            }
             atomic_write_file(
                 &backup.path,
                 &backup.original_content,
@@ -1466,26 +1572,35 @@ impl RemediationEngine {
             restored.push(backup.path);
         }
 
-        // Remove legacy root snapshot first so deleting latest.json never reactivates an old session
-        let legacy_path = project_root.join(ROLLBACK_FILENAME);
-        if legacy_path.is_file() {
-            fs::remove_file(&legacy_path).with_context(|| {
+        if is_pending {
+            fs::remove_file(&snapshot_path).with_context(|| {
                 format!(
-                    "Failed to remove legacy rollback snapshot at {}",
-                    legacy_path.display()
+                    "Failed to clear pending rollback journal at {}",
+                    snapshot_path.display()
                 )
             })?;
-        }
-        let latest_path = project_root
-            .join(ROLLBACK_DIR)
-            .join(LATEST_ROLLBACK_FILENAME);
-        if latest_path.is_file() {
-            fs::remove_file(&latest_path).with_context(|| {
-                format!(
-                    "Failed to clear active rollback session at {}",
-                    latest_path.display()
-                )
-            })?;
+        } else {
+            // Remove legacy root snapshot first so deleting latest.json never reactivates an old session
+            let legacy_path = project_root.join(ROLLBACK_FILENAME);
+            if legacy_path.is_file() {
+                fs::remove_file(&legacy_path).with_context(|| {
+                    format!(
+                        "Failed to remove legacy rollback snapshot at {}",
+                        legacy_path.display()
+                    )
+                })?;
+            }
+            let latest_path = project_root
+                .join(ROLLBACK_DIR)
+                .join(LATEST_ROLLBACK_FILENAME);
+            if latest_path.is_file() {
+                fs::remove_file(&latest_path).with_context(|| {
+                    format!(
+                        "Failed to clear active rollback session at {}",
+                        latest_path.display()
+                    )
+                })?;
+            }
         }
         Ok(restored)
     }
@@ -1970,5 +2085,61 @@ httpx = "^0.27.0"
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().starts_with("rollback-"));
         assert!(still_has_history);
+    }
+
+    #[test]
+    fn test_setuptools_with_stray_poetry_section_targets_project_dependencies() {
+        let orig = r#"[build-system]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pep621-pkg"
+version = "0.1.0"
+
+[tool.poetry]
+description = "legacy metadata"
+"#;
+        let updated = add_dependency_to_pyproject(orig, "requests", ">=2.31.0").unwrap();
+        assert!(updated.contains("dependencies = [\"requests>=2.31.0\"]"));
+        assert!(!updated.contains("[tool.poetry.dependencies]"));
+    }
+
+    #[test]
+    fn test_pending_journal_blocks_new_apply_and_recovers_via_rollback() {
+        let dir = TempTestDir::new("pending_journal_recovery");
+        let file = dir.path().join("requirements.txt");
+        fs::write(&file, "requests>=2.28.0\n").unwrap();
+
+        let rollbacks_dir = dir.path().join(ROLLBACK_DIR);
+        fs::create_dir_all(&rollbacks_dir).unwrap();
+        let pending = rollbacks_dir.join("pending-100-1-1.json");
+        let snapshot = RollbackSnapshot {
+            timestamp: 100,
+            backups: vec![FileBackup {
+                path: file.clone(),
+                original_content: "requests>=2.28.0\n".to_string(),
+            }],
+            descriptions: vec!["Add httpx".to_string()],
+            pre_diagnostics: vec![],
+            fixes: vec![],
+        };
+        // Simulate partial write before crash
+        fs::write(&file, "requests>=2.28.0\nhttpx\n").unwrap();
+        fs::write(&pending, serde_json::to_string_pretty(&snapshot).unwrap()).unwrap();
+
+        let engine = RemediationEngine::new();
+        assert!(engine.has_rollback_session(dir.path()));
+
+        // A new apply must refuse to proceed until pending recovery completes
+        let fix = FixAction::new("Add pydantic", &file, "pydantic");
+        let blocked = engine.apply_fixes_transactional(&[fix], Some(dir.path()));
+        assert!(blocked.is_err());
+
+        // Rolling back recovers the partially modified file and clears the pending journal
+        let restored = engine.rollback_session(dir.path()).unwrap();
+        assert_eq!(restored, vec![file.clone()]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "requests>=2.28.0\n");
+        assert!(!pending.exists());
+        assert!(!engine.has_rollback_session(dir.path()));
     }
 }

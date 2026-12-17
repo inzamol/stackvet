@@ -363,16 +363,23 @@ impl SecurityAnalyzer {
                     .iter()
                     .filter(|d| d.rule_id.0 == "DEP-006")
                     .count();
+                let skipped_note = if skipped_unpinned_count > 0 {
+                    format!(
+                        " ({skipped_unpinned_count} unpinned dependency(ies) skipped without a lockfile)"
+                    )
+                } else {
+                    String::new()
+                };
                 let (cache_status_str, message) = if let Some(ref err) = refresh_failure_err {
                     (
                         "stale",
-                        format!("Vulnerability advisory database refresh failed: {err}. Falling back to existing local cache."),
+                        format!("Vulnerability advisory database refresh failed: {err}. Falling back to existing local cache.{skipped_note}"),
                     )
                 } else {
                     (
                         "stale",
                         format!(
-                            "Vulnerability scan performed using expired local advisory cache (age: {}d, TTL: {}d)",
+                            "Vulnerability scan performed using expired local advisory cache (age: {}d, TTL: {}d){skipped_note}",
                             age_days, ttl_days
                         ),
                     )
@@ -395,13 +402,40 @@ impl SecurityAnalyzer {
                     .iter()
                     .filter(|d| d.rule_id.0 == "DEP-006")
                     .count();
+                let skipped_note = if skipped_unpinned_count > 0 {
+                    format!(
+                        " ({skipped_unpinned_count} unpinned dependency(ies) skipped without a lockfile)"
+                    )
+                } else {
+                    String::new()
+                };
                 let (v_status, cache_status_str, message) = if let Some(ref err) =
                     refresh_failure_err
                 {
                     (
                         VulnerabilityCheckStatus::CompletedWithWarnings,
                         "cached",
-                        format!("Vulnerability advisory database refresh failed: {err}. Falling back to existing local cache."),
+                        format!("Vulnerability advisory database refresh failed: {err}. Falling back to existing local cache.{skipped_note}"),
+                    )
+                } else if skipped_unpinned_count > 0 {
+                    let cache_status = if fetched_from_network {
+                        "fresh"
+                    } else {
+                        "cached"
+                    };
+                    let msg = if dep_006_count > 0 {
+                        format!(
+                            "Vulnerability check completed with partial coverage: {dep_006_count} finding(s) detected via OSV.dev{skipped_note}"
+                        )
+                    } else {
+                        format!(
+                            "Vulnerability check completed with partial coverage: 0 vulnerabilities in pinned dependencies via OSV.dev{skipped_note}"
+                        )
+                    };
+                    (
+                        VulnerabilityCheckStatus::CompletedWithWarnings,
+                        cache_status,
+                        msg,
                     )
                 } else {
                     let cache_status = if fetched_from_network {

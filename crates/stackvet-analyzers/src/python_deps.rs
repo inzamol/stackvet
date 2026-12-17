@@ -599,7 +599,7 @@ impl Analyzer for PythonDependencyAnalyzer {
                     let first_manifest = decls[0].1;
                     let member_summary = decls
                         .iter()
-                        .map(|(m, _, c)| format!("'{}' declares '{}'", m, c))
+                        .map(|(m, _, c)| format!("'{}' declares '{}'", m, redact_constraint_url(c)))
                         .collect::<Vec<_>>()
                         .join(", ");
 
@@ -611,7 +611,7 @@ impl Analyzer for PythonDependencyAnalyzer {
                                 .unwrap_or(path)
                                 .to_string_lossy()
                                 .replace('\\', "/");
-                            format!("- {} ({}): {}", m, rel, c)
+                            format!("- {} ({}): {}", m, rel, redact_constraint_url(c))
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
@@ -638,6 +638,16 @@ impl Analyzer for PythonDependencyAnalyzer {
         }
 
         Ok(diagnostics)
+    }
+}
+
+/// Redacts direct URL references (which may contain credentials/tokens) before formatting diagnostics.
+fn redact_constraint_url(constraint: &str) -> &str {
+    let trimmed = constraint.trim();
+    if trimmed.starts_with('@') || trimmed.contains("://") {
+        "@ <direct-url>"
+    } else {
+        constraint
     }
 }
 
@@ -680,5 +690,71 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dep001_redacts_credentials_in_direct_url_constraints() {
+        let root = Path::new("/tmp/ws_redact");
+        let mut ws_a = PythonProjectInfo {
+            manifest_file: root.join("a/pyproject.toml"),
+            ..Default::default()
+        };
+        ws_a.direct_dependencies.insert(
+            "secretpkg".to_string(),
+            "@ https://user:supersecret_token@internal.example/a.whl".to_string(),
+        );
+        let mut ws_b = PythonProjectInfo {
+            manifest_file: root.join("b/pyproject.toml"),
+            ..Default::default()
+        };
+        ws_b.direct_dependencies.insert(
+            "secretpkg".to_string(),
+            "@ https://user:other_token@internal.example/b.whl".to_string(),
+        );
+
+        let mut py_info = PythonProjectInfo {
+            manifest_file: root.join("pyproject.toml"),
+            ..Default::default()
+        };
+        py_info
+            .workspace_members
+            .push(stackvet_core::WorkspaceMemberInfo {
+                name: "a".to_string(),
+                version: None,
+                root_dir: root.join("a"),
+                manifest_path: root.join("a/pyproject.toml"),
+                dependencies: ws_a.direct_dependencies.clone(),
+                dev_dependencies: Default::default(),
+                optional_dependencies: Default::default(),
+                peer_dependencies: Default::default(),
+                scripts: Default::default(),
+            });
+        py_info
+            .workspace_members
+            .push(stackvet_core::WorkspaceMemberInfo {
+                name: "b".to_string(),
+                version: None,
+                root_dir: root.join("b"),
+                manifest_path: root.join("b/pyproject.toml"),
+                dependencies: ws_b.direct_dependencies.clone(),
+                dev_dependencies: Default::default(),
+                optional_dependencies: Default::default(),
+                peer_dependencies: Default::default(),
+                scripts: Default::default(),
+            });
+
+        let mut ctx = ProjectContext::new(root.to_path_buf());
+        ctx.python = Some(py_info);
+
+        let diags = PythonDependencyAnalyzer::new(true)
+            .analyze(&ctx)
+            .expect("analyze");
+        let dep001 = diags
+            .iter()
+            .find(|d| d.rule_id.0 == "DEP-001")
+            .expect("Expected DEP-001 conflict");
+        assert!(!dep001.message.contains("supersecret_token"));
+        assert!(!dep001.explanation.contains("other_token"));
+        assert!(dep001.message.contains("@ <direct-url>"));
     }
 }
