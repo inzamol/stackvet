@@ -114,11 +114,36 @@ pub fn parse_pipfile_lock(content: &str) -> LockfileData {
 struct Pep440Version {
     epoch: u64,
     release: Vec<u64>,
-    // 0 = dev, 1 = alpha, 2 = beta, 3 = rc/c, 4 = final, 5 = post
+    // 0 = dev, 1 = alpha, 2 = beta, 3 = rc/c, 4 = final
     phase: u8,
     phase_num: u64,
+    post_num: Option<u64>,
     dev_num: Option<u64>,
     local: Option<String>,
+}
+
+fn normalize_pep440_local(raw: &str) -> Option<String> {
+    let norm = raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', '_'], ".")
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .map(|seg| {
+            if seg.chars().all(|c| c.is_ascii_digit()) {
+                let trimmed = seg.trim_start_matches('0');
+                if trimmed.is_empty() {
+                    "0"
+                } else {
+                    trimmed
+                }
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".");
+    (!norm.is_empty()).then_some(norm)
 }
 
 impl Pep440Version {
@@ -129,10 +154,7 @@ impl Pep440Version {
         }
         // Preserve normalized PEP 440 local version label (+...) for explicit local-version pins
         let (main, local) = match trimmed.split_once('+') {
-            Some((m, l)) => {
-                let norm_local = l.trim().to_ascii_lowercase().replace(['-', '_'], ".");
-                (m.trim(), (!norm_local.is_empty()).then_some(norm_local))
-            }
+            Some((m, l)) => (m.trim(), normalize_pep440_local(l)),
             None => (trimmed, None),
         };
         let (epoch, rest) = if let Some((ep, after)) = main.split_once('!') {
@@ -150,6 +172,7 @@ impl Pep440Version {
         let mut release = Vec::new();
         let mut phase: u8 = 4;
         let mut phase_num: u64 = 0;
+        let mut post_num: Option<u64> = None;
         let mut dev_num: Option<u64> = None;
         let mut in_release = true;
         let mut pending_tag: Option<&str> = None;
@@ -158,10 +181,11 @@ impl Pep440Version {
                          num: u64,
                          phase: &mut u8,
                          phase_num: &mut u64,
+                         post_num: &mut Option<u64>,
                          dev_num: &mut Option<u64>| {
             match tag {
                 "dev" => {
-                    if *phase == 4 {
+                    if *phase == 4 && post_num.is_none() {
                         *phase = 0;
                         *phase_num = num;
                     } else {
@@ -181,8 +205,7 @@ impl Pep440Version {
                     *phase_num = num;
                 }
                 "post" | "r" | "rev" => {
-                    *phase = 5;
-                    *phase_num = num;
+                    *post_num = Some(num);
                 }
                 _ => {}
             }
@@ -191,10 +214,24 @@ impl Pep440Version {
         for part in parts {
             if let Some(tag) = pending_tag.take() {
                 if let Ok(n) = part.parse::<u64>() {
-                    apply_tag(tag, n, &mut phase, &mut phase_num, &mut dev_num);
+                    apply_tag(
+                        tag,
+                        n,
+                        &mut phase,
+                        &mut phase_num,
+                        &mut post_num,
+                        &mut dev_num,
+                    );
                     continue;
                 } else {
-                    apply_tag(tag, 0, &mut phase, &mut phase_num, &mut dev_num);
+                    apply_tag(
+                        tag,
+                        0,
+                        &mut phase,
+                        &mut phase_num,
+                        &mut post_num,
+                        &mut dev_num,
+                    );
                 }
             }
 
@@ -219,7 +256,14 @@ impl Pep440Version {
                             .collect::<String>()
                             .parse::<u64>()
                             .unwrap_or(0);
-                        apply_tag(tag, n, &mut phase, &mut phase_num, &mut dev_num);
+                        apply_tag(
+                            tag,
+                            n,
+                            &mut phase,
+                            &mut phase_num,
+                            &mut post_num,
+                            &mut dev_num,
+                        );
                     } else {
                         pending_tag = Some(suffix);
                     }
@@ -238,7 +282,14 @@ impl Pep440Version {
                 if tag.is_empty() {
                     phase_num = n;
                 } else {
-                    apply_tag(tag, n, &mut phase, &mut phase_num, &mut dev_num);
+                    apply_tag(
+                        tag,
+                        n,
+                        &mut phase,
+                        &mut phase_num,
+                        &mut post_num,
+                        &mut dev_num,
+                    );
                 }
             } else {
                 pending_tag = Some(part);
@@ -246,7 +297,14 @@ impl Pep440Version {
         }
 
         if let Some(tag) = pending_tag.take() {
-            apply_tag(tag, 0, &mut phase, &mut phase_num, &mut dev_num);
+            apply_tag(
+                tag,
+                0,
+                &mut phase,
+                &mut phase_num,
+                &mut post_num,
+                &mut dev_num,
+            );
         }
 
         if release.is_empty() {
@@ -258,6 +316,7 @@ impl Pep440Version {
             release,
             phase,
             phase_num,
+            post_num,
             dev_num,
             local,
         })
@@ -303,6 +362,9 @@ impl Ord for Pep440Version {
         }
         if self.phase_num != other.phase_num {
             return self.phase_num.cmp(&other.phase_num);
+        }
+        if self.post_num != other.post_num {
+            return self.post_num.cmp(&other.post_num);
         }
         match (self.dev_num, other.dev_num) {
             (Some(a), Some(b)) => a.cmp(&b),
@@ -462,7 +524,11 @@ pub fn pep_version_satisfies(req_str: &str, locked_version: &str) -> bool {
             {
                 // PEP 440: exclusive `>V` must NOT match post-releases of `V` unless `V` is already a post-release
                 if lv.cmp(&tv) != Ordering::Greater
-                    || (tv.phase == 4 && lv.phase == 5 && lv.release_eq(&tv))
+                    || (tv.post_num.is_none()
+                        && lv.post_num.is_some()
+                        && lv.release_eq(&tv)
+                        && lv.phase == tv.phase
+                        && lv.phase_num == tv.phase_num)
                 {
                     return false;
                 }
@@ -476,7 +542,10 @@ pub fn pep_version_satisfies(req_str: &str, locked_version: &str) -> bool {
             {
                 // PEP 440: exclusive `<V` must NOT match pre/dev-releases of `V` unless `V` itself is pre/dev
                 if lv.cmp(&tv) != Ordering::Less
-                    || (tv.phase == 4 && lv.phase < 4 && lv.release_eq(&tv))
+                    || (tv.phase == 4
+                        && tv.post_num.is_none()
+                        && lv.phase < 4
+                        && lv.release_eq(&tv))
                 {
                     return false;
                 }
@@ -588,6 +657,7 @@ pub fn check_pep_constraints_compatibility(
 
     // Extract candidate versions
     let mut all_candidates: Vec<String> = vec!["0.0.0".to_string()];
+    let mut expanded_bases: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (_, c) in &non_wildcards {
         for part in c.split(',') {
             let full_target = part
@@ -596,8 +666,10 @@ pub fn check_pep_constraints_compatibility(
             let clean_part = full_target
                 .trim_end_matches(|ch: char| !ch.is_ascii_digit())
                 .trim();
-            if !clean_part.is_empty() && !all_candidates.contains(&clean_part.to_string()) {
-                all_candidates.push(clean_part.to_string());
+            if !clean_part.is_empty() && expanded_bases.insert(clean_part.to_string()) {
+                if !all_candidates.contains(&clean_part.to_string()) {
+                    all_candidates.push(clean_part.to_string());
+                }
                 let nums: Vec<u64> = clean_part
                     .split('.')
                     .filter_map(|s| s.parse().ok())
@@ -1006,13 +1078,17 @@ develop = true
             compare_numeric_versions("1.2.3", "1.2.3.post1"),
             Ordering::Less
         );
-        // PEP 440 exclusive bounds exclude pre-releases of final upper bounds and post-releases of final lower bounds
+        // PEP 440 exclusive bounds exclude pre-releases of final upper bounds and post-releases of non-post lower bounds
         assert!(!pep_version_satisfies(">=1.2.3rc1,<1.2.3", "1.2.3rc2"));
         assert!(pep_version_satisfies(">=1.2.3rc1,<1.2.3rc3", "1.2.3rc2"));
         assert!(!pep_version_satisfies(">=1.2.3,<2.0.0", "1.2.3rc1"));
         assert!(!pep_version_satisfies(">1.0.0", "1.0.0.post1"));
-        // PEP 440 local labels
+        assert!(!pep_version_satisfies(">1.0.0rc1", "1.0.0rc1.post1"));
+        assert!(pep_version_satisfies(">1.0.0rc1.post1", "1.0.0rc1.post2"));
+        // PEP 440 local labels & numeric local segment normalization
         assert!(pep_version_satisfies("==1.0.0+cpu", "1.0.0+cpu"));
+        assert!(pep_version_satisfies("==1.0.0+cpu.01", "1.0.0+cpu.1"));
+        assert!(!pep_version_satisfies("!=1.0.0+cpu.01", "1.0.0+cpu.1"));
         assert!(!pep_version_satisfies("==1.0.0+cpu", "1.0.0+gpu"));
         assert!(pep_version_satisfies("!=1.0.0+cpu", "1.0.0+gpu"));
         assert!(pep_version_satisfies("==1.0.0", "1.0.0+gpu"));

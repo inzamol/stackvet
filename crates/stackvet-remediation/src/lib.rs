@@ -1206,6 +1206,47 @@ fn stage_fixes(
     Ok(staged)
 }
 
+fn validate_restore_target_within_root(target: &Path, project_root: &Path) -> Result<PathBuf> {
+    if target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        anyhow::bail!(
+            "Refusing to restore rollback path with parent traversal: {}",
+            target.display()
+        );
+    }
+
+    let canon_root = fs::canonicalize(project_root)
+        .with_context(|| format!("Failed to resolve project root {}", project_root.display()))?;
+    let candidate = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        canon_root.join(target)
+    };
+
+    let parent = candidate
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&canon_root);
+    let canon_parent = fs::canonicalize(parent).with_context(|| {
+        format!(
+            "Failed to resolve rollback target parent directory {}",
+            parent.display()
+        )
+    })?;
+    if !canon_parent.starts_with(&canon_root) {
+        anyhow::bail!(
+            "Refusing to restore rollback path outside project root {}: {}",
+            canon_root.display(),
+            target.display()
+        );
+    }
+
+    validate_regular_non_symlink_target(&candidate)?;
+    Ok(candidate)
+}
+
 impl RemediationEngine {
     pub fn new() -> Self {
         Self
@@ -1548,28 +1589,34 @@ impl RemediationEngine {
                 n.starts_with(PENDING_ROLLBACK_PREFIX) || n == LEGACY_PENDING_ROLLBACK_FILENAME
             });
 
-        let mut restored = Vec::new();
+        // Validate every restore target stays strictly inside project_root and is a regular non-symlink
+        let mut validated_backups = Vec::with_capacity(snapshot.backups.len());
         for backup in snapshot.backups {
-            validate_regular_non_symlink_target(&backup.path)?;
+            let resolved_path = validate_restore_target_within_root(&backup.path, project_root)?;
+            validated_backups.push((backup.path, resolved_path, backup.original_content));
+        }
+
+        let mut restored = Vec::new();
+        for (orig_backup_path, resolved_path, original_content) in validated_backups {
             if is_pending {
-                if let Ok(cur) = fs::read_to_string(&backup.path) {
-                    if cur == backup.original_content {
+                if let Ok(cur) = fs::read_to_string(&resolved_path) {
+                    if cur == original_content {
                         continue;
                     }
                 }
             }
             atomic_write_file(
-                &backup.path,
-                &backup.original_content,
+                &resolved_path,
+                &original_content,
                 WriteSecurityMode::PreserveTarget,
             )
             .with_context(|| {
                 format!(
                     "Failed to restore original content to {}",
-                    backup.path.display()
+                    resolved_path.display()
                 )
             })?;
-            restored.push(backup.path);
+            restored.push(orig_backup_path);
         }
 
         if is_pending {
@@ -2141,5 +2188,34 @@ description = "legacy metadata"
         assert_eq!(fs::read_to_string(&file).unwrap(), "requests>=2.28.0\n");
         assert!(!pending.exists());
         assert!(!engine.has_rollback_session(dir.path()));
+    }
+
+    #[test]
+    fn test_rollback_rejects_escaping_backup_path_outside_project_root() {
+        let outer = TempTestDir::new("rollback_escape_outer");
+        let project = outer.path().join("repo");
+        let rollbacks_dir = project.join(ROLLBACK_DIR);
+        fs::create_dir_all(&rollbacks_dir).unwrap();
+
+        let victim = outer.path().join("victim.txt");
+        fs::write(&victim, "untouched\n").unwrap();
+
+        let pending = rollbacks_dir.join("pending-200-1-1.json");
+        let snapshot = RollbackSnapshot {
+            timestamp: 200,
+            backups: vec![FileBackup {
+                path: PathBuf::from("../victim.txt"),
+                original_content: "pwned\n".to_string(),
+            }],
+            descriptions: vec!["Malicious restore".to_string()],
+            pre_diagnostics: vec![],
+            fixes: vec![],
+        };
+        fs::write(&pending, serde_json::to_string_pretty(&snapshot).unwrap()).unwrap();
+
+        let engine = RemediationEngine::new();
+        let res = engine.rollback_session(&project);
+        assert!(res.is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
     }
 }
