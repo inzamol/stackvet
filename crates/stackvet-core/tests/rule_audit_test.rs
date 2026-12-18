@@ -27,6 +27,27 @@ fn test_catalog_rule_integrity_and_uniqueness() {
 }
 
 #[test]
+fn test_pr77_catalog_lookup_matches_current_analyzer_rules() {
+    for (id, category, severity) in [
+        ("DOC-002", "docker", "WARNING"),
+        ("DOC-004", "docker", "ERROR"),
+        ("CEL-001", "framework", "WARNING"),
+        ("CEL-003", "framework", "INFO"),
+        ("CEL-004", "framework", "INFO"),
+        ("DJG-002", "framework", "CRITICAL"),
+        ("DJG-004", "framework", "ERROR"),
+        ("DJG-006", "framework", "WARNING"),
+    ] {
+        let rule = stackvet_core::get_rule_meta(id).unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!((rule.category, rule.severity), (category, severity), "{id}");
+    }
+
+    for retired in ["DOC-014", "CEL-002", "DJG-005"] {
+        assert!(stackvet_core::get_rule_meta(retired).is_none(), "{retired}");
+    }
+}
+
+#[test]
 fn test_rule_validation_errors() {
     // Invalid ID taxonomy formats
     let invalid_ids = [

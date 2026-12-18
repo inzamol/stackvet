@@ -240,25 +240,33 @@ impl VulnCacheManager {
         Ok(())
     }
 
+    /// Returns all matching cached vulnerabilities across matching entries (merging aliases and wildcard versions),
+    /// deduplicated by vulnerability ID while preserving entry order.
     pub fn lookup<'a>(
         &self,
         cache: &'a VulnDatabaseCache,
         package: &str,
         ecosystem: &str,
         version: &str,
-    ) -> Option<&'a [CachedVulnerability]> {
+    ) -> Vec<&'a CachedVulnerability> {
         let norm_pkg = normalize_pkg_name(package, ecosystem);
         let norm_eco = ecosystem.to_ascii_lowercase();
+        let mut results = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
 
         for entry in &cache.entries {
             if entry.ecosystem.to_ascii_lowercase() == norm_eco
                 && normalize_pkg_name(&entry.package, ecosystem) == norm_pkg
                 && (entry.version == version || entry.version == "*")
             {
-                return Some(&entry.vulnerabilities);
+                for v in &entry.vulnerabilities {
+                    if seen_ids.insert(v.id.as_str()) {
+                        results.push(v);
+                    }
+                }
             }
         }
-        None
+        results
     }
 }
 

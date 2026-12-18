@@ -194,19 +194,8 @@ pub fn parse_inline_suppressions(source: &str) -> Vec<InlineSuppression> {
         let line_num = idx + 1;
         let trimmed = line.trim();
 
-        // Extract comment segment if present
-        let comment_text = if let Some(pos) = trimmed.find("//") {
-            &trimmed[pos + 2..]
-        } else if let Some(pos) = trimmed.find('#') {
-            &trimmed[pos + 1..]
-        } else if let Some(pos) = trimmed.find("/*") {
-            let after = &trimmed[pos + 2..];
-            if let Some(end) = after.find("*/") {
-                &after[..end]
-            } else {
-                after
-            }
-        } else {
+        // Extract comment segment outside string literals, picking the earliest comment token
+        let Some(comment_text) = extract_inline_comment(trimmed) else {
             continue;
         };
 
@@ -255,6 +244,51 @@ pub fn parse_inline_suppressions(source: &str) -> Vec<InlineSuppression> {
 
 fn is_full_line_comment(line: &str) -> bool {
     line.starts_with('#') || line.starts_with("//") || line.starts_with("/*")
+}
+
+/// Finds the earliest comment marker (`#`, `//`, or `/*`) outside quoted strings and URLs (`://`).
+fn extract_inline_comment(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' && q != b'`' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' | b'`' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'#' => return Some(&line[i + 1..]),
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                // Skip URL scheme `://`
+                if i > 0 && bytes[i - 1] == b':' {
+                    i += 2;
+                    continue;
+                }
+                return Some(&line[i + 2..]);
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                let after = &line[i + 2..];
+                return Some(after.split("*/").next().unwrap_or(after));
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn parse_stackvet_directive(
@@ -690,5 +724,39 @@ def foo():
         let sql = inlines.iter().find(|i| i.rule_id == "SQL-001").unwrap();
         assert_eq!(sql.line, 11);
         assert_eq!(sql.reason, Some("Legacy unindexed query".to_string()));
+    }
+
+    #[test]
+    fn test_pr77_suppression_ignores_quoted_markers_and_stops_at_block_end() {
+        let source = r##"const fake = "# stackvet:disable=DEP-001";
+const alsoFake = '// stackvet:disable=NDEP-001';
+const template = `/* stackvet:disable=DOC-002 */`;
+const escaped = "\" // stackvet:disable=CEL-001"; // stackvet:disable-line=DJG-006
+doWork(); /* stackvet:ignore[CEL-003]: reason */ "# stackvet:disable=CEL-004";
+"##;
+        let suppressions = parse_inline_suppressions(source);
+        let actual: Vec<_> = suppressions
+            .iter()
+            .map(|s| (s.rule_id.as_str(), s.line, s.reason.as_deref()))
+            .collect();
+        assert_eq!(
+            actual,
+            [("DJG-006", 4, None), ("CEL-003", 5, Some("reason"))]
+        );
+    }
+
+    #[test]
+    fn test_inline_suppression_with_urls_before_or_after_hash() {
+        let py_code = r#"
+# stackvet:ignore[DEP-001]: see https://example.com/docs
+url = "https://example.com/api" # stackvet:disable-line=SEC-001
+"#;
+        let inlines = parse_inline_suppressions(py_code);
+        assert_eq!(inlines.len(), 2);
+        let dep = inlines.iter().find(|i| i.rule_id == "DEP-001").unwrap();
+        assert_eq!(dep.reason.as_deref(), Some("see https://example.com/docs"));
+        assert!(inlines
+            .iter()
+            .any(|i| i.rule_id == "SEC-001" && i.line == 3));
     }
 }

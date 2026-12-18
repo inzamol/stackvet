@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Clone, Default)]
 pub struct ImportGraph {
     edges: Vec<(String, String)>,
+    edge_set: HashSet<(String, String)>,
     nodes: HashSet<String>,
 }
 
@@ -22,7 +23,9 @@ impl ImportGraph {
         let t = to.into();
         self.nodes.insert(f.clone());
         self.nodes.insert(t.clone());
-        self.edges.push((f, t));
+        if self.edge_set.insert((f.clone(), t.clone())) {
+            self.edges.push((f, t));
+        }
     }
 
     pub fn node_count(&self) -> usize {
@@ -46,7 +49,7 @@ impl ImportGraph {
     }
 
     pub fn has_edge(&self, from: &str, to: &str) -> bool {
-        self.edges.iter().any(|(f, t)| f == from && t == to)
+        self.edge_set.contains(&(from.to_string(), to.to_string()))
     }
 
     /// Finds all circular dependencies using Tarjan's Strongly Connected Components algorithm
@@ -80,14 +83,17 @@ impl ImportGraph {
         cycles
     }
 
-    /// Formats graph in Mermaid flowchart syntax
+    /// Formats graph in Mermaid flowchart syntax with deterministic node IDs and escaped labels
     pub fn to_mermaid(&self) -> String {
         let mut out = String::from("flowchart TD\n");
+        let mut sorted_nodes: Vec<&String> = self.nodes.iter().collect();
+        sorted_nodes.sort();
+
         let mut id_map: HashMap<&str, String> = HashMap::new();
-        for (counter, node) in self.nodes.iter().enumerate() {
+        for (counter, node) in sorted_nodes.into_iter().enumerate() {
             let id = format!("N{}", counter);
             id_map.insert(node.as_str(), id.clone());
-            out.push_str(&format!("    {}[\"{}\"]\n", id, node));
+            out.push_str(&format!("    {}[\"{}\"]\n", id, escape_mermaid_label(node)));
         }
 
         for (from, to) in &self.edges {
@@ -98,11 +104,15 @@ impl ImportGraph {
         out
     }
 
-    /// Formats graph in Graphviz DOT format
+    /// Formats graph in Graphviz DOT format with escaped labels
     pub fn to_dot(&self) -> String {
         let mut out = String::from("digraph G {\n    rankdir=LR;\n");
         for (from, to) in &self.edges {
-            out.push_str(&format!("    \"{}\" -> \"{}\";\n", from, to));
+            out.push_str(&format!(
+                "    \"{}\" -> \"{}\";\n",
+                escape_dot_label(from),
+                escape_dot_label(to)
+            ));
         }
         out.push_str("}\n");
         out
@@ -129,6 +139,20 @@ impl ImportGraph {
         }
         out
     }
+}
+
+fn escape_mermaid_label(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "#quot;")
+        .replace('\n', " ")
+        .replace('\r', "")
+}
+
+fn escape_dot_label(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 #[cfg(test)]
@@ -161,5 +185,39 @@ mod tests {
         let cycles = graph.find_cycles();
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0], vec!["loop.py".to_string()]);
+    }
+
+    #[test]
+    fn test_pr77_graph_keeps_direction_and_escapes_line_breaks() {
+        let mut graph = ImportGraph::new();
+        graph.add_node("z.py");
+        graph.add_import("b\r\nname.py", "a.py");
+        assert!(graph.has_edge("b\r\nname.py", "a.py"));
+        assert!(!graph.has_edge("a.py", "b\r\nname.py"));
+        graph.add_import("a.py", "b\r\nname.py");
+
+        assert_eq!(
+            graph.to_mermaid(),
+            "flowchart TD\n    N0[\"a.py\"]\n    N1[\"b name.py\"]\n    N2[\"z.py\"]\n    N1 --> N0\n    N0 --> N1\n"
+        );
+        assert!(graph.to_dot().contains("\"a.py\" -> \"b\\r\\nname.py\";"));
+    }
+
+    #[test]
+    fn test_edge_dedup_deterministic_mermaid_and_escaping() {
+        let mut graph = ImportGraph::new();
+        graph.add_import("b\"file.py", "a\\mod.py");
+        graph.add_import("b\"file.py", "a\\mod.py");
+        assert_eq!(graph.edge_count(), 1);
+
+        let mermaid = graph.to_mermaid();
+        assert_eq!(graph.to_mermaid(), mermaid);
+        // Sorted node IDs: `a\mod.py` -> N0, `b"file.py` -> N1
+        assert!(mermaid.contains("N0[\"a\\\\mod.py\"]"));
+        assert!(mermaid.contains("N1[\"b#quot;file.py\"]"));
+        assert!(mermaid.contains("N1 --> N0"));
+
+        let dot = graph.to_dot();
+        assert!(dot.contains("\"b\\\"file.py\" -> \"a\\\\mod.py\";"));
     }
 }

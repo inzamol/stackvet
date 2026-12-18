@@ -2305,7 +2305,7 @@ async fn main() -> Result<()> {
             let engine = RemediationEngine::new();
 
             if *rollback {
-                if !engine.has_rollback_session(&project_root) {
+                if !engine.try_has_rollback_session(&project_root)? {
                     println!(
                         "{}",
                         "No active rollback session found in target directory.".yellow()
@@ -2430,7 +2430,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Verify { .. }) => {
             let engine = RemediationEngine::new();
-            if !engine.has_rollback_session(&project_root) {
+            if !engine.try_has_rollback_session(&project_root)? {
                 println!(
                     "{}",
                     "No active rollback session found. Running full project diagnostic verification..."

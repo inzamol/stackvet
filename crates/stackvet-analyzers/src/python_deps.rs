@@ -173,7 +173,23 @@ impl Analyzer for PythonDependencyAnalyzer {
                 });
 
             if !is_declared {
-                let target_pypi_name = pypi_alts
+                let installed_pypi_name = pypi_alts
+                    .and_then(|alts| {
+                        alts.iter().copied().find(|alt| {
+                            py_info.installed_packages.contains_key(*alt)
+                                || py_info
+                                    .installed_packages
+                                    .contains_key(&normalize_package_name(alt))
+                        })
+                    })
+                    .or_else(|| {
+                        py_info
+                            .installed_packages
+                            .contains_key(pkg_name.as_str())
+                            .then_some(pkg_name.as_str())
+                    });
+
+                let default_pypi_name = pypi_alts
                     .and_then(|alts| alts.first().copied())
                     .unwrap_or(pkg_name.as_str());
 
@@ -184,8 +200,8 @@ impl Analyzer for PythonDependencyAnalyzer {
                         .with_span(stackvet_core::TextSpan::single_line(first_line, 1, 1))
                 };
 
-                // Check if in lockfile (transitive dependency) -> DEP-007
-                if py_info.installed_packages.contains_key(target_pypi_name) {
+                // Check if any mapped package alternative is in lockfile (transitive dependency) -> DEP-007
+                if let Some(target_pypi_name) = installed_pypi_name {
                     let mut builder = Diagnostic::builder(
                         "DEP-007",
                         Severity::Warning,
@@ -245,12 +261,12 @@ impl Analyzer for PythonDependencyAnalyzer {
                     ))
                     .remediation(format!(
                         "Run 'uv add {}' or add '{}' to pyproject.toml dependencies.",
-                        target_pypi_name, target_pypi_name
+                        default_pypi_name, default_pypi_name
                     ))
                     .fix(FixAction::new(
-                        format!("Add {} to pyproject.toml", target_pypi_name),
+                        format!("Add {} to pyproject.toml", default_pypi_name),
                         py_info.manifest_file.clone(),
-                        target_pypi_name,
+                        default_pypi_name,
                     ));
 
                     for &(occ_file, occ_line, ref occ_span) in
@@ -465,6 +481,10 @@ impl Analyzer for PythonDependencyAnalyzer {
                                         pkg_name, locked_ver, req_spec
                                     ))
                                     .file(&py_info.manifest_file)
+                                    .related_location(
+                                        DiagnosticLocation::new(lock_file_path.clone())
+                                            .with_message(format!("Lockfile '{}' disagrees with {}", lock_name, manifest_name)),
+                                    )
                                     .explanation(format!(
                                         "The version locked in {} does not satisfy the requirement in {}. Run '{} lock' to update the lockfile.",
                                         lock_name, manifest_name, py_info.package_manager
@@ -484,6 +504,10 @@ impl Analyzer for PythonDependencyAnalyzer {
                                     pkg_name, manifest_name, lock_name
                                 ))
                                 .file(&py_info.manifest_file)
+                                .related_location(
+                                    DiagnosticLocation::new(lock_file_path.clone())
+                                        .with_message(format!("Lockfile '{}' is missing dependency", lock_name)),
+                                )
                                 .explanation(
                                     "A dependency is declared in project configuration but does not exist in the lockfile.",
                                 )
@@ -575,7 +599,7 @@ impl Analyzer for PythonDependencyAnalyzer {
                     let first_manifest = decls[0].1;
                     let member_summary = decls
                         .iter()
-                        .map(|(m, _, c)| format!("'{}' declares '{}'", m, c))
+                        .map(|(m, _, c)| format!("'{}' declares '{}'", m, redact_constraint_url(c)))
                         .collect::<Vec<_>>()
                         .join(", ");
 
@@ -587,7 +611,7 @@ impl Analyzer for PythonDependencyAnalyzer {
                                 .unwrap_or(path)
                                 .to_string_lossy()
                                 .replace('\\', "/");
-                            format!("- {} ({}): {}", m, rel, c)
+                            format!("- {} ({}): {}", m, rel, redact_constraint_url(c))
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
@@ -614,5 +638,123 @@ impl Analyzer for PythonDependencyAnalyzer {
         }
 
         Ok(diagnostics)
+    }
+}
+
+/// Redacts direct URL references (which may contain credentials/tokens) before formatting diagnostics.
+fn redact_constraint_url(constraint: &str) -> &str {
+    let trimmed = constraint.trim();
+    if trimmed.starts_with('@') || trimmed.contains("://") {
+        "@ <direct-url>"
+    } else {
+        constraint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stackvet_core::PythonProjectInfo;
+
+    #[test]
+    fn test_dep007_matches_alternative_installed_distribution() {
+        let dir = std::env::temp_dir().join("stackvet_py_alt_dep007");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("pyproject.toml");
+        let app_py = dir.join("app.py");
+        fs::write(&manifest, "[project]\nname = \"demo\"\ndependencies = []\n").unwrap();
+        fs::write(&app_py, "import cv2\n").unwrap();
+
+        let mut py_info = PythonProjectInfo {
+            manifest_file: manifest,
+            ..Default::default()
+        };
+        py_info
+            .installed_packages
+            .insert("opencv-python-headless".to_string(), "4.9.0".to_string());
+
+        let mut ctx = ProjectContext::new(dir.clone());
+        ctx.python = Some(py_info);
+        ctx.source_files.push(app_py);
+
+        let diags = PythonDependencyAnalyzer::new(true)
+            .analyze(&ctx)
+            .expect("analyze");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.rule_id.0 == "DEP-007" && d.message.contains("opencv-python-headless")),
+            "Expected DEP-007 for opencv-python-headless, got: {:?}",
+            diags
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dep001_redacts_credentials_in_direct_url_constraints() {
+        let root = Path::new("/tmp/ws_redact");
+        let mut ws_a = PythonProjectInfo {
+            manifest_file: root.join("a/pyproject.toml"),
+            ..Default::default()
+        };
+        ws_a.direct_dependencies.insert(
+            "secretpkg".to_string(),
+            "@ https://user:supersecret_token@internal.example/a.whl".to_string(),
+        );
+        let mut ws_b = PythonProjectInfo {
+            manifest_file: root.join("b/pyproject.toml"),
+            ..Default::default()
+        };
+        ws_b.direct_dependencies.insert(
+            "secretpkg".to_string(),
+            "@ https://user:other_token@internal.example/b.whl".to_string(),
+        );
+
+        let mut py_info = PythonProjectInfo {
+            manifest_file: root.join("pyproject.toml"),
+            ..Default::default()
+        };
+        py_info
+            .workspace_members
+            .push(stackvet_core::WorkspaceMemberInfo {
+                name: "a".to_string(),
+                version: None,
+                root_dir: root.join("a"),
+                manifest_path: root.join("a/pyproject.toml"),
+                dependencies: ws_a.direct_dependencies.clone(),
+                dev_dependencies: Default::default(),
+                optional_dependencies: Default::default(),
+                peer_dependencies: Default::default(),
+                scripts: Default::default(),
+            });
+        py_info
+            .workspace_members
+            .push(stackvet_core::WorkspaceMemberInfo {
+                name: "b".to_string(),
+                version: None,
+                root_dir: root.join("b"),
+                manifest_path: root.join("b/pyproject.toml"),
+                dependencies: ws_b.direct_dependencies.clone(),
+                dev_dependencies: Default::default(),
+                optional_dependencies: Default::default(),
+                peer_dependencies: Default::default(),
+                scripts: Default::default(),
+            });
+
+        let mut ctx = ProjectContext::new(root.to_path_buf());
+        ctx.python = Some(py_info);
+
+        let diags = PythonDependencyAnalyzer::new(true)
+            .analyze(&ctx)
+            .expect("analyze");
+        let dep001 = diags
+            .iter()
+            .find(|d| d.rule_id.0 == "DEP-001")
+            .expect("Expected DEP-001 conflict");
+        assert!(!dep001.message.contains("supersecret_token"));
+        assert!(!dep001.explanation.contains("other_token"));
+        assert!(dep001.message.contains("@ <direct-url>"));
     }
 }

@@ -401,6 +401,30 @@ dependencies = [
 }
 
 #[test]
+fn test_pr77_cli_reports_invalid_rollback_state_for_fix_and_verify() {
+    let temp = TempTestDir::new("invalid-rollback");
+    let latest = temp.path().join(".stackvet/rollbacks/latest.json");
+    fs::create_dir_all(&latest).unwrap();
+
+    for args in [&["fix", "--rollback"][..], &["verify"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_stackvet"))
+            .arg("--path")
+            .arg(temp.path())
+            .arg("--offline")
+            .args(args)
+            .output()
+            .expect("run stackvet");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?} unexpectedly succeeded");
+        assert!(
+            stderr.contains("Target is not a regular file") && stderr.contains("latest.json"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(latest.is_dir());
+}
+
+#[test]
 fn test_cli_fix_command_executes_safely_and_creates_rollback() {
     let temp = TempTestDir::new("cli-fix-command");
     let root = temp.path();

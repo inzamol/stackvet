@@ -228,7 +228,7 @@ Run `stackvet doctor` or `stackvet scan` directly in any Node.js, TypeScript, Py
 | **FastAPI & Python Frameworks** | Blocking calls in async routes, missing response models, wildcard CORS, path parameter discrepancies, SQLAlchemy N+1 queries, Django settings, Celery risks | `FAP-xxx`, `SQL-xxx`, `DJG-xxx`, `CEL-xxx` |
 | **Environment & Drift** | Node (`.nvmrc`, `package.json` engines) and Python (`.python-version`, `pyproject.toml`) runtime drift against Dockerfile base images and CI test matrices | `ENV-001` through `ENV-003` |
 | **Architecture & Imports** | Circular import cycle detection, unresolvable module imports, dead orphan files, deprecated stdlib, architectural tier violations | `IMP-001`–`IMP-004`, `ARC-001`–`ARC-002` |
-| **Docker & Containers** | Security best practices, root user risks, unpinned base images, sensitive file leaks, caching optimizations | `DOC-001` through `DOC-014` |
+| **Docker & Containers** | Security best practices, root user risks, unpinned base images, sensitive file leaks, caching optimizations | `DOC-001` through `DOC-013` |
 | **CI Workflows** | Matrix mismatches, unpinned dependencies, outdated GitHub Actions, quality gates, hardcoded secrets | `CI-001` through `CI-006` |
 
 👉 *Browse full rule descriptions and remediation strategies in the [Rules Catalog](rules.md).*

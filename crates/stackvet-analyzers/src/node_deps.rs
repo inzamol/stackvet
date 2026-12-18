@@ -493,8 +493,7 @@ impl Analyzer for NodeDependencyAnalyzer {
                             .or_else(|| constraint.strip_prefix("link:"))
                             .unwrap_or(constraint)
                             .trim();
-                        let target_path = ctx.root.join(raw_path);
-                        if !target_path.exists() {
+                        if raw_path.is_empty() || !ctx.root.join(raw_path).exists() {
                             diagnostics.push(
                                 Diagnostic::builder("NDEP-004", Severity::Warning, LanguageTarget::Node)
                                     .message(format!(
@@ -546,6 +545,10 @@ impl Analyzer for NodeDependencyAnalyzer {
                                         dep_name, locked_ver, constraint
                                     ))
                                     .file(&node_info.package_json_path)
+                                    .related_location(
+                                        DiagnosticLocation::new(lock_file_path.clone())
+                                            .with_message(format!("Lockfile '{}' disagrees with package.json", lock_name)),
+                                    )
                                     .explanation(format!(
                                         "The version locked in {} does not satisfy the constraint in package.json. Run '{} install' to align the lockfile with manifest declarations.",
                                         lock_name, node_info.package_manager
@@ -565,6 +568,10 @@ impl Analyzer for NodeDependencyAnalyzer {
                                     dep_name, lock_name
                                 ))
                                 .file(&node_info.package_json_path)
+                                .related_location(
+                                    DiagnosticLocation::new(lock_file_path.clone())
+                                        .with_message(format!("Lockfile '{}' is missing dependency", lock_name)),
+                                )
                                 .explanation(
                                     "A dependency is declared in package.json but does not exist in the lockfile. This indicates an uncommitted package or out-of-sync lockfile.",
                                 )
@@ -837,5 +844,45 @@ impl Analyzer for NodeDependencyAnalyzer {
         }
 
         Ok(diagnostics)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stackvet_core::NodeProjectInfo;
+
+    #[test]
+    fn test_ndep004_empty_file_and_link_dependency_paths_flagged() {
+        let dir = std::env::temp_dir().join("stackvet_ndep004_empty_file_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pkg_json = dir.join("package.json");
+        let lock_file = dir.join("package-lock.json");
+        std::fs::write(&pkg_json, "{}").unwrap();
+        std::fs::write(&lock_file, "{}").unwrap();
+
+        let mut node_info = NodeProjectInfo {
+            package_json_path: pkg_json,
+            lock_file: Some(lock_file),
+            ..Default::default()
+        };
+        node_info
+            .dependencies
+            .insert("local-a".to_string(), "file:".to_string());
+        node_info
+            .dependencies
+            .insert("local-b".to_string(), "link:   ".to_string());
+
+        let mut ctx = ProjectContext::new(dir.clone());
+        ctx.node = Some(node_info);
+
+        let diags = NodeDependencyAnalyzer::new()
+            .analyze(&ctx)
+            .expect("analyze");
+        let ndep004_count = diags.iter().filter(|d| d.rule_id.0 == "NDEP-004").count();
+        assert_eq!(ndep004_count, 2, "Expected NDEP-004 for both empty paths");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
