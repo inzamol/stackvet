@@ -33,11 +33,34 @@ fn sync_dir_durable(dir: &Path) -> Result<()> {
 }
 
 fn ensure_dir_with_permissions(dir: &Path, owner_only: bool) -> Result<()> {
-    if !dir.exists() {
-        fs::create_dir_all(dir)
-            .with_context(|| format!("Failed to create directory {}", dir.display()))?;
-        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let _ = sync_dir_durable(parent);
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("Refusing symlinked directory target: {}", dir.display());
+            }
+            if !meta.is_dir() {
+                anyhow::bail!("Path exists and is not a directory: {}", dir.display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("Failed to create directory {}", dir.display()))?;
+            let meta = fs::symlink_metadata(dir).with_context(|| {
+                format!("Failed to inspect created directory {}", dir.display())
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                anyhow::bail!(
+                    "Refusing unsafe created directory target: {}",
+                    dir.display()
+                );
+            }
+            if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = sync_dir_durable(parent);
+            }
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Failed to inspect directory {}", dir.display()));
         }
     }
     #[cfg(unix)]
@@ -51,14 +74,97 @@ fn ensure_dir_with_permissions(dir: &Path, owner_only: bool) -> Result<()> {
     Ok(())
 }
 
-/// Atomically writes `content` to `path` by writing to a temporary sibling file and renaming.
-/// Preserves existing target permissions (or restricts rollback artifacts to owner-only on Unix).
-fn atomic_write_file(path: &Path, content: &str, mode: WriteSecurityMode) -> Result<()> {
+/// Validates `.stackvet` and `.stackvet/rollbacks` stay strictly non-symlink directories within `project_root`.
+fn validate_rollback_dir_within_root(
+    project_root: &Path,
+    create_if_missing: bool,
+) -> Result<Option<PathBuf>> {
+    let canon_root = fs::canonicalize(project_root)
+        .with_context(|| format!("Failed to resolve project root {}", project_root.display()))?;
+    let mut curr = canon_root.clone();
+
+    for comp in Path::new(ROLLBACK_DIR).components() {
+        curr.push(comp);
+        match fs::symlink_metadata(&curr) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    anyhow::bail!(
+                        "Refusing to use symlinked rollback directory component: {}",
+                        curr.display()
+                    );
+                }
+                if !meta.is_dir() {
+                    anyhow::bail!(
+                        "Rollback directory component is not a directory: {}",
+                        curr.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !create_if_missing {
+                    return Ok(None);
+                }
+                match fs::create_dir(&curr) {
+                    Ok(()) => {
+                        if let Some(parent) = curr.parent() {
+                            let _ = sync_dir_durable(parent);
+                        }
+                    }
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(ce) => {
+                        return Err(ce).with_context(|| {
+                            format!("Failed to create rollback directory {}", curr.display())
+                        });
+                    }
+                }
+                let meta = fs::symlink_metadata(&curr).with_context(|| {
+                    format!("Failed to inspect rollback directory {}", curr.display())
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    anyhow::bail!(
+                        "Refusing unsafe rollback directory component: {}",
+                        curr.display()
+                    );
+                }
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to inspect rollback directory {}", curr.display())
+                });
+            }
+        }
+
+        let canon_curr = fs::canonicalize(&curr)
+            .with_context(|| format!("Failed to resolve rollback directory {}", curr.display()))?;
+        if !canon_curr.starts_with(&canon_root) {
+            anyhow::bail!(
+                "Refusing rollback directory escaping project root {}: {}",
+                canon_root.display(),
+                curr.display()
+            );
+        }
+        curr = canon_curr;
+    }
+
+    Ok(Some(curr))
+}
+
+enum AtomicWriteError {
+    BeforeRename(anyhow::Error),
+    AfterRenameSync(anyhow::Error),
+}
+
+fn atomic_write_file_checked(
+    path: &Path,
+    content: &str,
+    mode: WriteSecurityMode,
+) -> std::result::Result<(), AtomicWriteError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    ensure_dir_with_permissions(parent, matches!(mode, WriteSecurityMode::OwnerOnly))?;
+    ensure_dir_with_permissions(parent, matches!(mode, WriteSecurityMode::OwnerOnly))
+        .map_err(AtomicWriteError::BeforeRename)?;
 
     #[cfg(unix)]
     let preserved_perms = if matches!(mode, WriteSecurityMode::PreserveTarget) {
@@ -82,7 +188,7 @@ fn atomic_write_file(path: &Path, content: &str, mode: WriteSecurityMode) -> Res
         nanos
     ));
 
-    if let Err(err) = (|| -> Result<()> {
+    let write_and_rename = (|| -> Result<()> {
         use std::io::Write;
         let mut f = fs::File::create(&tmp_path)
             .with_context(|| format!("Failed to create temporary file {}", tmp_path.display()))?;
@@ -111,14 +217,27 @@ fn atomic_write_file(path: &Path, content: &str, mode: WriteSecurityMode) -> Res
                 path.display()
             )
         })?;
-        sync_dir_durable(parent)?;
         Ok(())
-    })() {
+    })();
+
+    if let Err(err) = write_and_rename {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+        return Err(AtomicWriteError::BeforeRename(err));
+    }
+
+    if let Err(err) = sync_dir_durable(parent) {
+        return Err(AtomicWriteError::AfterRenameSync(err));
     }
 
     Ok(())
+}
+
+/// Atomically writes `content` to `path` by writing to a temporary sibling file and renaming.
+/// Preserves existing target permissions (or restricts rollback artifacts to owner-only on Unix).
+fn atomic_write_file(path: &Path, content: &str, mode: WriteSecurityMode) -> Result<()> {
+    atomic_write_file_checked(path, content, mode).map_err(|e| match e {
+        AtomicWriteError::BeforeRename(err) | AtomicWriteError::AfterRenameSync(err) => err,
+    })
 }
 
 /// Extracts the raw package name from a Python PEP 508 requirement specifier
@@ -1082,6 +1201,8 @@ pub struct FixPreview {
 pub struct FileBackup {
     pub path: PathBuf,
     pub original_content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_content: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1330,6 +1451,9 @@ impl RemediationEngine {
         // Phase 1: In-memory simulation and validation
         let staged = stage_fixes(fixes)?;
 
+        let root = project_root.unwrap_or_else(|| Path::new("."));
+        let canon_root = fs::canonicalize(root).ok();
+
         let mut modified_targets: Vec<(PathBuf, String, String)> = Vec::new();
         let mut backups = Vec::new();
         let mut previews = Vec::new();
@@ -1348,9 +1472,21 @@ impl RemediationEngine {
             });
 
             if has_changes {
+                let backup_path = fs::canonicalize(&path)
+                    .ok()
+                    .map(|canon_target| {
+                        if let Some(ref cr) = canon_root {
+                            if let Ok(rel) = canon_target.strip_prefix(cr) {
+                                return rel.to_path_buf();
+                            }
+                        }
+                        canon_target
+                    })
+                    .unwrap_or_else(|| path.clone());
                 backups.push(FileBackup {
-                    path: path.clone(),
+                    path: backup_path,
                     original_content: orig_content.clone(),
+                    installed_content: Some(new_content.clone()),
                 });
                 modified_targets.push((path, orig_content, new_content));
             }
@@ -1368,13 +1504,13 @@ impl RemediationEngine {
         let _tx_guard = REMEDIATION_TX_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let root = project_root.unwrap_or_else(|| Path::new("."));
-        let rollbacks_dir = root.join(ROLLBACK_DIR);
-        if let Some(existing_pending) = Self::find_pending_journal(&rollbacks_dir) {
-            anyhow::bail!(
-                "Interrupted remediation transaction found at {}. Run 'stackvet fix --rollback' before applying new fixes.",
-                existing_pending.display()
-            );
+        if let Some(existing_rollbacks_dir) = validate_rollback_dir_within_root(root, false)? {
+            if let Some(existing_pending) = Self::find_pending_journal(&existing_rollbacks_dir) {
+                anyhow::bail!(
+                    "Interrupted remediation transaction found at {}. Run 'stackvet fix --rollback' before applying new fixes.",
+                    existing_pending.display()
+                );
+            }
         }
 
         let now = std::time::SystemTime::now()
@@ -1390,6 +1526,8 @@ impl RemediationEngine {
         let json = serde_json::to_string_pretty(&snapshot)
             .context("Failed to serialize rollback snapshot before applying edits")?;
 
+        let rollbacks_dir = validate_rollback_dir_within_root(root, true)?
+            .context("Failed to resolve rollback directory")?;
         ensure_dir_with_permissions(&rollbacks_dir, true).with_context(|| {
             format!(
                 "Failed to prepare rollback directory {}",
@@ -1441,12 +1579,22 @@ impl RemediationEngine {
             let current_disk = fs::read_to_string(&path);
             let stale_or_missing = current_disk.as_deref().ok() != Some(orig_content.as_str());
             let write_res = if stale_or_missing {
-                Err(anyhow::anyhow!("Target file changed on disk since staging"))
+                Err((
+                    false,
+                    anyhow::anyhow!("Target file changed on disk since staging"),
+                ))
             } else {
-                atomic_write_file(&path, &new_content, WriteSecurityMode::PreserveTarget)
+                atomic_write_file_checked(&path, &new_content, WriteSecurityMode::PreserveTarget)
+                    .map_err(|e| match e {
+                        AtomicWriteError::BeforeRename(err) => (false, err),
+                        AtomicWriteError::AfterRenameSync(err) => (true, err),
+                    })
             };
 
-            if let Err(write_err) = write_res {
+            if let Err((renamed, write_err)) = write_res {
+                if renamed {
+                    written_so_far.push((path.clone(), orig_content, new_content));
+                }
                 let failed = revert_written(written_so_far);
                 if failed.is_empty() {
                     let _ = fs::remove_file(&pending_path);
@@ -1521,20 +1669,30 @@ impl RemediationEngine {
         pending.into_iter().next()
     }
 
-    fn active_rollback_path(project_root: &Path) -> Option<PathBuf> {
-        let rollbacks_dir = project_root.join(ROLLBACK_DIR);
-        if let Some(pending) = Self::find_pending_journal(&rollbacks_dir) {
-            return Some(pending);
-        }
-        let latest = rollbacks_dir.join(LATEST_ROLLBACK_FILENAME);
-        if latest.is_file() {
-            return Some(latest);
+    fn resolve_active_rollback_path(project_root: &Path) -> Result<Option<PathBuf>> {
+        if let Some(rollbacks_dir) = validate_rollback_dir_within_root(project_root, false)? {
+            if let Some(pending) = Self::find_pending_journal(&rollbacks_dir) {
+                validate_regular_non_symlink_target(&pending)?;
+                return Ok(Some(pending));
+            }
+            let latest = rollbacks_dir.join(LATEST_ROLLBACK_FILENAME);
+            if fs::symlink_metadata(&latest).is_ok() {
+                validate_regular_non_symlink_target(&latest)?;
+                return Ok(Some(latest));
+            }
         }
         let legacy = project_root.join(ROLLBACK_FILENAME);
-        if legacy.is_file() {
-            return Some(legacy);
+        if fs::symlink_metadata(&legacy).is_ok() {
+            validate_regular_non_symlink_target(&legacy)?;
+            return Ok(Some(legacy));
         }
-        None
+        Ok(None)
+    }
+
+    fn active_rollback_path(project_root: &Path) -> Option<PathBuf> {
+        Self::resolve_active_rollback_path(project_root)
+            .ok()
+            .flatten()
     }
 
     /// Checks if a rollback session exists
@@ -1544,12 +1702,13 @@ impl RemediationEngine {
 
     /// Reads active rollback snapshot
     pub fn read_rollback_snapshot(&self, project_root: &Path) -> Result<RollbackSnapshot> {
-        let snapshot_path = Self::active_rollback_path(project_root).with_context(|| {
-            format!(
-                "No active rollback session found in {}",
-                project_root.display()
-            )
-        })?;
+        let snapshot_path =
+            Self::resolve_active_rollback_path(project_root)?.with_context(|| {
+                format!(
+                    "No active rollback session found in {}",
+                    project_root.display()
+                )
+            })?;
 
         let content = fs::read_to_string(&snapshot_path).with_context(|| {
             format!(
@@ -1567,12 +1726,13 @@ impl RemediationEngine {
         let _tx_guard = REMEDIATION_TX_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let snapshot_path = Self::active_rollback_path(project_root).with_context(|| {
-            format!(
-                "No active rollback session found in {}",
-                project_root.display()
-            )
-        })?;
+        let snapshot_path =
+            Self::resolve_active_rollback_path(project_root)?.with_context(|| {
+                format!(
+                    "No active rollback session found in {}",
+                    project_root.display()
+                )
+            })?;
         let content = fs::read_to_string(&snapshot_path).with_context(|| {
             format!(
                 "Failed to read rollback snapshot from {}",
@@ -1593,16 +1753,41 @@ impl RemediationEngine {
         let mut validated_backups = Vec::with_capacity(snapshot.backups.len());
         for backup in snapshot.backups {
             let resolved_path = validate_restore_target_within_root(&backup.path, project_root)?;
-            validated_backups.push((backup.path, resolved_path, backup.original_content));
+            validated_backups.push((
+                backup.path,
+                resolved_path,
+                backup.original_content,
+                backup.installed_content,
+            ));
         }
 
         let mut restored = Vec::new();
-        for (orig_backup_path, resolved_path, original_content) in validated_backups {
+        let mut external_conflicts = Vec::new();
+        for (orig_backup_path, resolved_path, original_content, installed_content) in
+            validated_backups
+        {
             if is_pending {
-                if let Ok(cur) = fs::read_to_string(&resolved_path) {
-                    if cur == original_content {
+                match (
+                    fs::read_to_string(&resolved_path),
+                    installed_content.as_deref(),
+                ) {
+                    (Ok(cur), _) if cur == original_content => continue,
+                    (Ok(cur), Some(expected)) if cur != expected => {
+                        external_conflicts.push(format!(
+                            "{} (target modified externally after transaction start)",
+                            resolved_path.display()
+                        ));
                         continue;
                     }
+                    (Err(e), Some(_)) => {
+                        external_conflicts.push(format!(
+                            "{} (failed to verify current contents: {})",
+                            resolved_path.display(),
+                            e
+                        ));
+                        continue;
+                    }
+                    _ => {}
                 }
             }
             atomic_write_file(
@@ -1620,6 +1805,13 @@ impl RemediationEngine {
         }
 
         if is_pending {
+            if !external_conflicts.is_empty() {
+                anyhow::bail!(
+                    "Refused to overwrite external edits during pending recovery for [{}]; recovery snapshot retained at {}.",
+                    external_conflicts.join(", "),
+                    snapshot_path.display()
+                );
+            }
             fs::remove_file(&snapshot_path).with_context(|| {
                 format!(
                     "Failed to clear pending rollback journal at {}",
@@ -2165,6 +2357,7 @@ description = "legacy metadata"
             backups: vec![FileBackup {
                 path: file.clone(),
                 original_content: "requests>=2.28.0\n".to_string(),
+                installed_content: Some("requests>=2.28.0\nhttpx\n".to_string()),
             }],
             descriptions: vec!["Add httpx".to_string()],
             pre_diagnostics: vec![],
@@ -2206,6 +2399,7 @@ description = "legacy metadata"
             backups: vec![FileBackup {
                 path: PathBuf::from("../victim.txt"),
                 original_content: "pwned\n".to_string(),
+                installed_content: None,
             }],
             descriptions: vec!["Malicious restore".to_string()],
             pre_diagnostics: vec![],
@@ -2217,5 +2411,90 @@ description = "legacy metadata"
         let res = engine.rollback_session(&project);
         assert!(res.is_err());
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
+    }
+
+    #[test]
+    fn test_pending_recovery_refuses_to_overwrite_external_edits() {
+        let dir = TempTestDir::new("pending_external_conflict");
+        let file = dir.path().join("requirements.txt");
+        fs::write(&file, "requests>=2.28.0\n").unwrap();
+
+        let rollbacks_dir = dir.path().join(ROLLBACK_DIR);
+        fs::create_dir_all(&rollbacks_dir).unwrap();
+        let pending = rollbacks_dir.join("pending-300-1-1.json");
+        let snapshot = RollbackSnapshot {
+            timestamp: 300,
+            backups: vec![FileBackup {
+                path: PathBuf::from("requirements.txt"),
+                original_content: "requests>=2.28.0\n".to_string(),
+                installed_content: Some("requests>=2.28.0\nhttpx\n".to_string()),
+            }],
+            descriptions: vec!["Add httpx".to_string()],
+            pre_diagnostics: vec![],
+            fixes: vec![],
+        };
+        // Simulate external manual edit differing from both original and expected transaction output
+        let external_edit = "requests>=2.28.0\n# manual hotfix\n";
+        fs::write(&file, external_edit).unwrap();
+        fs::write(&pending, serde_json::to_string_pretty(&snapshot).unwrap()).unwrap();
+
+        let engine = RemediationEngine::new();
+        let res = engine.rollback_session(dir.path());
+        assert!(res.is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), external_edit);
+        assert!(pending.exists());
+    }
+
+    #[test]
+    fn test_apply_records_portable_root_relative_backup_path_and_rolls_back() {
+        let dir = TempTestDir::new("portable_backup_path");
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let file = dir.path().join("requirements.txt");
+        fs::write(&file, "requests>=2.28.0\n").unwrap();
+
+        // Pass a non-canonical path containing `sub/..`
+        let non_canon_file = sub.join("..").join("requirements.txt");
+        let engine = RemediationEngine::new();
+        let fix = FixAction::new("Add httpx", &non_canon_file, "httpx");
+        let report = engine
+            .apply_fixes_transactional(&[fix], Some(dir.path()))
+            .unwrap();
+        assert_eq!(report.applied_count, 1);
+
+        let snap = engine.read_rollback_snapshot(dir.path()).unwrap();
+        assert_eq!(snap.backups.len(), 1);
+        assert_eq!(snap.backups[0].path, PathBuf::from("requirements.txt"));
+        assert!(snap.backups[0]
+            .installed_content
+            .as_deref()
+            .is_some_and(|c| c.contains("httpx")));
+
+        let restored = engine.rollback_session(dir.path()).unwrap();
+        assert_eq!(restored, vec![PathBuf::from("requirements.txt")]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "requests>=2.28.0\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rollback_and_apply_reject_symlinked_rollbacks_dir() {
+        use std::os::unix::fs::symlink;
+
+        let outer = TempTestDir::new("rollback_symlink_dir");
+        let project = outer.path().join("repo");
+        let outside = outer.path().join("outside");
+        fs::create_dir_all(project.join(".stackvet")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, project.join(ROLLBACK_DIR)).unwrap();
+
+        let file = project.join("requirements.txt");
+        fs::write(&file, "requests>=2.28.0\n").unwrap();
+
+        let engine = RemediationEngine::new();
+        let fix = FixAction::new("Add httpx", &file, "httpx");
+        assert!(engine
+            .apply_fixes_transactional(&[fix], Some(&project))
+            .is_err());
+        assert!(engine.rollback_session(&project).is_err());
     }
 }

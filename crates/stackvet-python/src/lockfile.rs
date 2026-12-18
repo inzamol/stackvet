@@ -110,6 +110,29 @@ pub fn parse_pipfile_lock(content: &str) -> LockfileData {
     data
 }
 
+/// Consumes consecutive `<tag><digits>` runs in a single PEP 440 segment, returning any trailing bare tag.
+fn parse_pep_tag_runs<F>(mut rem: &str, mut on_run: F) -> Option<&str>
+where
+    F: FnMut(&str, u64),
+{
+    while !rem.is_empty() {
+        if let Some(digit_idx) = rem.find(|c: char| c.is_ascii_digit()) {
+            let tag = &rem[..digit_idx];
+            let digits_part = &rem[digit_idx..];
+            let digit_len = digits_part
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let n = digits_part[..digit_len].parse::<u64>().unwrap_or(0);
+            on_run(tag, n);
+            rem = &digits_part[digit_len..];
+        } else {
+            return Some(rem);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pep440Version {
     epoch: u64,
@@ -248,14 +271,7 @@ impl Pep440Version {
                         }
                     }
                     let suffix = &part[alpha_idx..];
-                    if let Some(digit_idx) = suffix.find(|c: char| c.is_ascii_digit()) {
-                        let tag = &suffix[..digit_idx];
-                        let n = suffix[digit_idx..]
-                            .chars()
-                            .take_while(|c| c.is_ascii_digit())
-                            .collect::<String>()
-                            .parse::<u64>()
-                            .unwrap_or(0);
+                    if let Some(trailing) = parse_pep_tag_runs(suffix, |tag, n| {
                         apply_tag(
                             tag,
                             n,
@@ -264,21 +280,14 @@ impl Pep440Version {
                             &mut post_num,
                             &mut dev_num,
                         );
-                    } else {
-                        pending_tag = Some(suffix);
+                    }) {
+                        pending_tag = Some(trailing);
                     }
                     continue;
                 }
             }
 
-            if let Some(digit_idx) = part.find(|c: char| c.is_ascii_digit()) {
-                let tag = &part[..digit_idx];
-                let n = part[digit_idx..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect::<String>()
-                    .parse::<u64>()
-                    .unwrap_or(0);
+            if let Some(trailing) = parse_pep_tag_runs(part, |tag, n| {
                 if tag.is_empty() {
                     phase_num = n;
                 } else {
@@ -291,8 +300,8 @@ impl Pep440Version {
                         &mut dev_num,
                     );
                 }
-            } else {
-                pending_tag = Some(part);
+            }) {
+                pending_tag = Some(trailing);
             }
         }
 
@@ -540,12 +549,20 @@ pub fn pep_version_satisfies(req_str: &str, locked_version: &str) -> bool {
             if let (Some(tv), Some(lv)) =
                 (Pep440Version::parse(target_trim), Pep440Version::parse(l))
             {
-                // PEP 440: exclusive `<V` must NOT match pre/dev-releases of `V` unless `V` itself is pre/dev
+                // PEP 440: exclusive `<V` must NOT match pre/dev-releases sharing `V`'s base
+                // unless `V` itself is pre/dev, nor dev-releases of a pre-release `V`.
+                let tv_is_pre = tv.phase < 4 || tv.dev_num.is_some();
+                let lv_is_pre = lv.phase < 4 || lv.dev_num.is_some();
+                let excluded_pre_of_same_base = !tv_is_pre && lv_is_pre && lv.release_eq(&tv);
+                let excluded_dev_of_same_pre = tv.dev_num.is_none()
+                    && lv.dev_num.is_some()
+                    && lv.release_eq(&tv)
+                    && lv.phase == tv.phase
+                    && lv.phase_num == tv.phase_num
+                    && lv.post_num == tv.post_num;
                 if lv.cmp(&tv) != Ordering::Less
-                    || (tv.phase == 4
-                        && tv.post_num.is_none()
-                        && lv.phase < 4
-                        && lv.release_eq(&tv))
+                    || excluded_pre_of_same_base
+                    || excluded_dev_of_same_pre
                 {
                     return false;
                 }
@@ -1092,6 +1109,20 @@ develop = true
         assert!(!pep_version_satisfies("==1.0.0+cpu", "1.0.0+gpu"));
         assert!(pep_version_satisfies("!=1.0.0+cpu", "1.0.0+gpu"));
         assert!(pep_version_satisfies("==1.0.0", "1.0.0+gpu"));
+
+        // Adjacent PEP 440 pre/post/dev suffixes within one dot-segment
+        assert!(pep_version_satisfies("==1.0rc1post1", "1.0rc1.post1"));
+        assert!(pep_version_satisfies("==1.0rc1dev1", "1.0rc1.dev1"));
+        assert!(pep_version_satisfies("==1.0.post1dev2", "1.0.post1.dev2"));
+
+        // PEP 440 exclusive `<V` on post-releases, dev-releases, and pre-releases
+        assert!(!pep_version_satisfies("<1.0.post1", "1.0rc1"));
+        assert!(!pep_version_satisfies("<1.0.post1", "1.0.post1.dev1"));
+        assert!(pep_version_satisfies("<1.0.post1", "1.0"));
+        assert!(pep_version_satisfies("<1.0.post1", "1.0.post0"));
+        assert!(pep_version_satisfies("<1.0.post1.dev2", "1.0.post1.dev1"));
+        assert!(!pep_version_satisfies("<1.0", "1.0.dev1"));
+        assert!(!pep_version_satisfies("<1.0rc2", "1.0rc2.dev1"));
     }
 
     #[test]
