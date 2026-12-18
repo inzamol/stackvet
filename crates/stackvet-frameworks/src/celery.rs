@@ -249,6 +249,35 @@ def clean_task():
     }
 
     #[test]
+    fn test_pr77_celery_reports_missing_task_options_and_only_runtime_apply() {
+        let source = "from celery import shared_task\n\
+                      @shared_task\n\
+                      async def send():\n    pass\n\
+                      send.apply()\n\
+                      send.apply_async()\n";
+        for (file, expected) in [
+            (
+                "tasks.py",
+                vec![("CEL-003", 2), ("CEL-004", 2), ("CEL-001", 5)],
+            ),
+            ("test_tasks.py", vec![("CEL-003", 2), ("CEL-004", 2)]),
+        ] {
+            let mut diags = Vec::new();
+            CeleryAnalyzer::new().check_celery_file(Path::new(file), source, &mut diags);
+            let actual: Vec<_> = diags
+                .iter()
+                .map(|d| {
+                    (
+                        d.rule_id.0.as_str(),
+                        d.location.span.as_ref().unwrap().start_line,
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected, "{file}");
+        }
+    }
+
+    #[test]
     fn test_celery_ast_ignores_non_celery_pandas_apply() {
         let content = r#"
 import pandas as pd

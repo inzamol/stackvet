@@ -2337,6 +2337,65 @@ requests = "^2.31.0"
     }
 
     #[test]
+    fn test_pr77_overlapping_spans_abort_entire_transaction() {
+        let dir = TempTestDir::new("overlap");
+        let source = dir.path().join("app.py");
+        let manifest = dir.path().join("requirements.txt");
+        fs::write(&source, "abcdef\n").unwrap();
+        fs::write(&manifest, "requests==2.28.0\n").unwrap();
+        let fixes = [
+            FixAction::new("Add httpx", &manifest, "httpx"),
+            FixAction::new("Replace bcd", &source, "X").with_span(TextSpan::single_line(1, 2, 5)),
+            FixAction::new("Replace def", &source, "Y").with_span(TextSpan::single_line(1, 4, 7)),
+        ];
+        let engine = RemediationEngine::new();
+        let Err(err) = engine.apply_fixes_transactional(&fixes, Some(dir.path())) else {
+            panic!("overlapping edits must be rejected");
+        };
+        assert!(format!("{err:#}").contains("Overlapping remediation spans"));
+        assert_eq!(fs::read_to_string(source).unwrap(), "abcdef\n");
+        assert_eq!(fs::read_to_string(manifest).unwrap(), "requests==2.28.0\n");
+        assert!(!engine.try_has_rollback_session(dir.path()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pr77_apply_and_rollback_preserve_target_mode_and_protect_snapshots() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempTestDir::new("permissions");
+        let source = dir.path().join("app.py");
+        fs::write(&source, "old\n").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o750)).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let engine = RemediationEngine::new();
+        let fix =
+            FixAction::new("Replace old", &source, "new").with_span(TextSpan::single_line(1, 1, 4));
+        engine
+            .apply_fixes_transactional(&[fix], Some(dir.path()))
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(&source).unwrap(), "new\n");
+        assert_eq!(mode(&source), 0o750);
+        let rollback_dir = dir.path().join(ROLLBACK_DIR);
+        assert_eq!(mode(&rollback_dir), 0o700);
+        assert_eq!(mode(&rollback_dir.join(LATEST_ROLLBACK_FILENAME)), 0o600);
+        for entry in fs::read_dir(&rollback_dir).unwrap() {
+            assert_eq!(mode(&entry.unwrap().path()), 0o600);
+        }
+
+        // A successful rollback must also clear any superseded legacy snapshot.
+        let legacy = dir.path().join(ROLLBACK_FILENAME);
+        fs::copy(rollback_dir.join(LATEST_ROLLBACK_FILENAME), &legacy).unwrap();
+        engine.rollback_session(dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&source).unwrap(), "old\n");
+        assert_eq!(mode(&source), 0o750);
+        assert!(!legacy.exists());
+        assert!(!engine.try_has_rollback_session(dir.path()).unwrap());
+    }
+
+    #[test]
     fn test_multiple_spans_same_file_do_not_corrupt_offsets() {
         let dir = TempTestDir::new("multi_span");
         let file = dir.path().join("app.py");

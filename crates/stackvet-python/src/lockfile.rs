@@ -1163,6 +1163,24 @@ develop = true
     }
 
     #[test]
+    fn test_pr77_pep_epochs_take_precedence_over_release_segments() {
+        for (constraint, version, expected) in [
+            (">=1!1.0", "999.0", false),
+            (">=1!1.0", "1!1.0.0", true),
+            (">=1!1.0", "2!0.1", true),
+            ("==1!1.2.*", "1!1.2.9", true),
+            ("==1!1.2.*", "1.2.9", false),
+            ("==1!1.2.*", "1!1.20", false),
+        ] {
+            assert_eq!(
+                pep_version_satisfies(constraint, version),
+                expected,
+                "{constraint} against {version}"
+            );
+        }
+    }
+
+    #[test]
     fn test_check_pep_constraints_compatibility() {
         // Compatible ranges
         let decls = [("api", ">=2.0.0,<3.0.0"), ("worker", ">=2.5.0,<3.0.0")];

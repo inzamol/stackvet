@@ -1128,6 +1128,22 @@ packages:
     }
 
     #[test]
+    fn test_pr77_npm_union_keeps_comparator_bounds_and_zero_major_caret() {
+        let range = ">=1.2.0 <1.4.0 || ^0.2.3";
+        for (version, expected) in [
+            ("1.1.9", false),
+            ("1.2.0", true),
+            ("1.3.9", true),
+            ("1.4.0", false),
+            ("0.2.2", false),
+            ("0.2.3", true),
+            ("0.3.0", false),
+        ] {
+            assert_eq!(npm_version_satisfies(range, version), expected, "{version}");
+        }
+    }
+
+    #[test]
     fn test_check_npm_constraints_compatibility() {
         // Compatible caret ranges
         let decls = [("app", "^18.0.0"), ("admin", "^18.2.0")];

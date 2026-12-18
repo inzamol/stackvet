@@ -298,6 +298,36 @@ ALLOWED_HOSTS = [
     }
 
     #[test]
+    fn test_pr77_django_marks_function_and_class_decorators_only() {
+        let source = r#"from django.views.decorators import csrf
+@csrf.csrf_exempt
+async def endpoint(request):
+    pass
+
+@csrf_exempt
+class View:
+    pass
+
+@not_csrf_exempt
+def safe_endpoint(request):
+    return "csrf_exempt"
+"#;
+        let path = Path::new("views.py");
+        let mut diags = Vec::new();
+        DjangoAnalyzer::new().check_django_file(path, source, &mut diags);
+        let actual: Vec<_> = diags
+            .iter()
+            .map(|d| {
+                (
+                    d.rule_id.0.as_str(),
+                    d.location.span.as_ref().unwrap().start_line,
+                )
+            })
+            .collect();
+        assert_eq!(actual, [("DJG-006", 2), ("DJG-006", 6)]);
+    }
+
+    #[test]
     fn test_django_ast_ignores_local_scope_settings_and_uses_last_debug_value() {
         let settings_py = r#"
 def helper():

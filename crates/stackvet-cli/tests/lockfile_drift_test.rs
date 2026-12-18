@@ -203,7 +203,14 @@ fn test_npm_constraint_drift_triggers_ndep004() {
         drift_diag.is_some(),
         "Expected NDEP-004 for constraint drift"
     );
-    let msg = &drift_diag.unwrap().message;
+    let drift_diag = drift_diag.unwrap();
+    assert_eq!(drift_diag.location.file_path, root.join("package.json"));
+    assert_eq!(drift_diag.related_locations.len(), 1);
+    assert_eq!(
+        drift_diag.related_locations[0].file_path,
+        root.join("package-lock.json")
+    );
+    let msg = &drift_diag.message;
     assert!(msg.contains("17.0.2"));
     assert!(msg.contains("^18.2.0"));
 }
@@ -557,6 +564,11 @@ dependencies = [
         drift_diag.is_some(),
         "Expected DEP-005 for requirement drift"
     );
+    for diag in [stale_diag.unwrap(), drift_diag.unwrap()] {
+        assert_eq!(diag.location.file_path, root.join("pyproject.toml"));
+        assert_eq!(diag.related_locations.len(), 1);
+        assert_eq!(diag.related_locations[0].file_path, root.join("uv.lock"));
+    }
     let msg = &drift_diag.unwrap().message;
     assert!(msg.contains("2.28.2"));
     assert!(msg.contains(">=2.31.0"));

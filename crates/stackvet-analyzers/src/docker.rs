@@ -385,6 +385,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_pr77_docker_reports_continued_unpinned_image_at_from_line() {
+        let source = concat!(
+            "FROM --platform=linux/amd64 \\\n",
+            "# image follows\n",
+            "  alpine:latest AS builder\n",
+            "FROM $RUNTIME_IMAGE\n",
+            "# python and pip are absent from the instructions\n",
+            "USER 0:1000\n",
+            "USER 1000:0\n",
+        );
+        let mut diags = Vec::new();
+        DockerAnalyzer::new().analyze_dockerfile(
+            Path::new("Dockerfile"),
+            source,
+            &mut diags,
+            Path::new("."),
+        );
+        let unpinned: Vec<_> = diags.iter().filter(|d| d.rule_id.0 == "DOC-002").collect();
+        assert_eq!(unpinned.len(), 1);
+        assert_eq!(unpinned[0].location.span.unwrap().start_line, 1);
+        assert!(unpinned[0].message.contains("alpine:latest"));
+        assert!(!diags
+            .iter()
+            .any(|d| matches!(d.rule_id.0.as_str(), "DOC-004" | "DOC-009" | "DOC-010")));
+    }
+
+    #[test]
     fn test_docker_multiline_continuations_platform_scratch_multistage_and_user_root() {
         let dir = std::env::temp_dir().join("stackvet_docker_ast_improvements");
         let _ = fs::remove_dir_all(&dir);

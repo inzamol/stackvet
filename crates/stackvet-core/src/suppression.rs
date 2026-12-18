@@ -727,6 +727,25 @@ def foo():
     }
 
     #[test]
+    fn test_pr77_suppression_ignores_quoted_markers_and_stops_at_block_end() {
+        let source = r##"const fake = "# stackvet:disable=DEP-001";
+const alsoFake = '// stackvet:disable=NDEP-001';
+const template = `/* stackvet:disable=DOC-002 */`;
+const escaped = "\" // stackvet:disable=CEL-001"; // stackvet:disable-line=DJG-006
+doWork(); /* stackvet:ignore[CEL-003]: reason */ "# stackvet:disable=CEL-004";
+"##;
+        let suppressions = parse_inline_suppressions(source);
+        let actual: Vec<_> = suppressions
+            .iter()
+            .map(|s| (s.rule_id.as_str(), s.line, s.reason.as_deref()))
+            .collect();
+        assert_eq!(
+            actual,
+            [("DJG-006", 4, None), ("CEL-003", 5, Some("reason"))]
+        );
+    }
+
+    #[test]
     fn test_inline_suppression_with_urls_before_or_after_hash() {
         let py_code = r#"
 # stackvet:ignore[DEP-001]: see https://example.com/docs

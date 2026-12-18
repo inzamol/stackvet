@@ -887,7 +887,7 @@ fn test_vuln_cache_lookup_merges_aliases_and_wildcards() {
     let dir = temp_test_dir("merge_lookup");
     let cache_path = dir.join("vulnerabilities.json");
     let mgr = VulnCacheManager::with_custom_path(cache_path);
-    let cache = VulnDatabaseCache {
+    let mut cache = VulnDatabaseCache {
         schema_version: "1.0.0".to_string(),
         source: "osv.dev".to_string(),
         last_updated: 0,
@@ -925,6 +925,21 @@ fn test_vuln_cache_lookup_merges_aliases_and_wildcards() {
             },
         ],
     };
+
+    // A matching alias still has to belong to the requested ecosystem and version.
+    for (ecosystem, version) in [("npm", "2.10.0"), ("PyPI", "2.9.0")] {
+        cache.entries.push(VulnCacheEntry {
+            package: "pydantic-core".to_string(),
+            ecosystem: ecosystem.to_string(),
+            version: version.to_string(),
+            vulnerabilities: vec![CachedVulnerability {
+                id: "GHSA-unrelated".to_string(),
+                summary: "Must not match this lookup".to_string(),
+                severity: "HIGH".to_string(),
+                fixed_in: None,
+            }],
+        });
+    }
 
     let found = mgr.lookup(&cache, "pydantic.core", "PyPI", "2.10.0");
     assert_eq!(found.len(), 2);

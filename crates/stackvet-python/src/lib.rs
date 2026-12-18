@@ -1017,6 +1017,19 @@ driver = importlib.import_module("database_driver")
     }
 
     #[test]
+    fn test_pr77_requirement_comment_can_follow_tab_without_consuming_url_fragment() {
+        let spec = "Demo_Pkg[cli]@https://example.test/demo.whl?build=2#sha256=abc\t# wheel";
+        assert_eq!(
+            parse_requirement_spec(spec),
+            Some((
+                "demo-pkg".to_string(),
+                "@https://example.test/demo.whl?build=2#sha256=abc".to_string(),
+            ))
+        );
+        assert_eq!(parse_requirement_spec("  # demo package"), None);
+    }
+
+    #[test]
     fn test_parse_pyproject() {
         let toml_str = r#"
 [project]

@@ -1046,6 +1046,43 @@ mod tests {
     }
 
     #[test]
+    fn test_pr77_related_lockfile_location_must_intersect_changed_hunk() {
+        use stackvet_core::{DiagnosticLocation, LanguageTarget, TextSpan};
+
+        let changed = vec![ChangedFile {
+            path: PathBuf::from("uv.lock"),
+            kind: FileDiffKind::Modified,
+            changed_lines: vec![20..=25],
+        }];
+        let drift = |package: &str, manifest_line, lockfile_line| {
+            Diagnostic::builder("DEP-005", Severity::Warning, LanguageTarget::Python)
+                .message(format!("Lockfile drift for {package}"))
+                .location(
+                    DiagnosticLocation::new("pyproject.toml").with_span(TextSpan::single_line(
+                        manifest_line,
+                        1,
+                        10,
+                    )),
+                )
+                .related_location(
+                    DiagnosticLocation::new("uv.lock").with_span(TextSpan::single_line(
+                        lockfile_line,
+                        1,
+                        10,
+                    )),
+                )
+                .build()
+        };
+        let touched = drift("httpx", 3, 25);
+        let untouched = drift("requests", 4, 26);
+        let result = PrAnalysisResult::analyze(changed, &[touched.clone(), untouched.clone()], &[]);
+        assert_eq!(result.new_diagnostics.len(), 1);
+        assert_eq!(result.new_diagnostics[0].message, touched.message);
+        assert_eq!(result.existing_diagnostics.len(), 1);
+        assert_eq!(result.existing_diagnostics[0].message, untouched.message);
+    }
+
+    #[test]
     fn test_pr_analysis_includes_manifest_triggered_regression_on_unchanged_importer() {
         let root = Path::new("/workspace");
         let changed = vec![ChangedFile::new(

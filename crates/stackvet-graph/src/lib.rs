@@ -188,6 +188,22 @@ mod tests {
     }
 
     #[test]
+    fn test_pr77_graph_keeps_direction_and_escapes_line_breaks() {
+        let mut graph = ImportGraph::new();
+        graph.add_node("z.py");
+        graph.add_import("b\r\nname.py", "a.py");
+        assert!(graph.has_edge("b\r\nname.py", "a.py"));
+        assert!(!graph.has_edge("a.py", "b\r\nname.py"));
+        graph.add_import("a.py", "b\r\nname.py");
+
+        assert_eq!(
+            graph.to_mermaid(),
+            "flowchart TD\n    N0[\"a.py\"]\n    N1[\"b name.py\"]\n    N2[\"z.py\"]\n    N1 --> N0\n    N0 --> N1\n"
+        );
+        assert!(graph.to_dot().contains("\"a.py\" -> \"b\\r\\nname.py\";"));
+    }
+
+    #[test]
     fn test_edge_dedup_deterministic_mermaid_and_escaping() {
         let mut graph = ImportGraph::new();
         graph.add_import("b\"file.py", "a\\mod.py");

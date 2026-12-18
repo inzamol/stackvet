@@ -589,6 +589,37 @@ fn extract_pinned_version(constraint: &str, ecosystem: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::extract_pinned_version;
+
+    #[test]
+    fn test_pr77_security_only_queries_exact_manifest_pins() {
+        for (ecosystem, constraint, expected) in [
+            (
+                "PyPI",
+                " == 2.0rc1 ; python_version >= '3.11' ",
+                Some("2.0rc1"),
+            ),
+            ("PyPI", "===1.2.3", Some("1.2.3")),
+            ("PyPI", "==1.2.*", None),
+            ("PyPI", "==1.2.3,!=1.2.4", None),
+            ("PyPI", "@ https://example.test/pkg.whl?build=2", None),
+            ("npm", "=v1.2.3-beta.1", Some("1.2.3-beta.1")),
+            ("npm", "1.2.3 || 2.0.0", None),
+            ("npm", "1.2", None),
+            ("npm", "latest", None),
+            ("npm", "file:../example", None),
+        ] {
+            assert_eq!(
+                extract_pinned_version(constraint, ecosystem).as_deref(),
+                expected,
+                "{ecosystem} constraint {constraint:?}"
+            );
+        }
+    }
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct OsvQueryResponse {
     #[serde(default)]

@@ -1089,6 +1089,29 @@ mod tests {
     }
 
     #[test]
+    fn test_pr77_scanner_checks_nested_ignores_without_reading_above_root() {
+        let outer = make_temp_dir("nested_stackvetignore");
+        let root = outer.join("app");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(outer.join(".stackvetignore"), "app/src/parent_only.py\n").unwrap();
+        fs::write(src.join(".stackvetignore"), "nested_only.py\n").unwrap();
+        let parent_only = src.join("parent_only.py");
+        let nested_only = src.join("nested_only.py");
+        fs::write(&parent_only, "pass\n").unwrap();
+        fs::write(&nested_only, "pass\n").unwrap();
+
+        let local = ProjectScanner::new(&root).with_parents(false);
+        assert!(local.is_accepted_source_file(&parent_only));
+        assert!(!local.is_accepted_source_file(&nested_only));
+        assert!(!ProjectScanner::new(&root)
+            .with_parents(true)
+            .is_accepted_source_file(&parent_only));
+
+        fs::remove_dir_all(outer).unwrap();
+    }
+
+    #[test]
     fn test_is_accepted_source_file_respects_root_relative_exclusions_and_stackvetignore() {
         // Parent directory outside `self.root` named `build` must not cause false exclusion
         let outer = make_temp_dir("ancestor_build_parent");
