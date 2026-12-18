@@ -110,6 +110,47 @@ pub fn parse_pipfile_lock(content: &str) -> LockfileData {
     data
 }
 
+/// Normalizes PEP 440 implicit numeric post-release syntax (`1.0-1` -> `1.0.post1`)
+/// before normalizing `-`/`_` separators into `.`.
+fn normalize_pep440_separators(rest: &str) -> String {
+    let lower = rest.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(lower.len() + 8);
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'-'
+            && i > 0
+            && bytes[i - 1].is_ascii_digit()
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j == bytes.len() || matches!(bytes[j], b'.' | b'-' | b'_') {
+                out.push_str(&lower[last..i]);
+                out.push_str(".post");
+                out.push_str(&lower[i + 1..j]);
+                i = j;
+                last = j;
+                continue;
+            }
+        }
+        if bytes[i] == b'-' || bytes[i] == b'_' {
+            out.push_str(&lower[last..i]);
+            out.push('.');
+            i += 1;
+            last = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&lower[last..]);
+    out
+}
+
 /// Consumes consecutive `<tag><digits>` runs in a single PEP 440 segment, returning any trailing bare tag.
 fn parse_pep_tag_runs<F>(mut rem: &str, mut on_run: F) -> Option<&str>
 where
@@ -186,7 +227,7 @@ impl Pep440Version {
             (0, main)
         };
 
-        let norm = rest.to_ascii_lowercase().replace(['-', '_'], ".");
+        let norm = normalize_pep440_separators(rest);
         let parts: Vec<&str> = norm.split('.').filter(|s| !s.is_empty()).collect();
         if parts.is_empty() {
             return None;
@@ -550,20 +591,11 @@ pub fn pep_version_satisfies(req_str: &str, locked_version: &str) -> bool {
                 (Pep440Version::parse(target_trim), Pep440Version::parse(l))
             {
                 // PEP 440: exclusive `<V` must NOT match pre/dev-releases sharing `V`'s base
-                // unless `V` itself is pre/dev, nor dev-releases of a pre-release `V`.
+                // unless `V` itself is pre/dev.
                 let tv_is_pre = tv.phase < 4 || tv.dev_num.is_some();
                 let lv_is_pre = lv.phase < 4 || lv.dev_num.is_some();
                 let excluded_pre_of_same_base = !tv_is_pre && lv_is_pre && lv.release_eq(&tv);
-                let excluded_dev_of_same_pre = tv.dev_num.is_none()
-                    && lv.dev_num.is_some()
-                    && lv.release_eq(&tv)
-                    && lv.phase == tv.phase
-                    && lv.phase_num == tv.phase_num
-                    && lv.post_num == tv.post_num;
-                if lv.cmp(&tv) != Ordering::Less
-                    || excluded_pre_of_same_base
-                    || excluded_dev_of_same_pre
-                {
+                if lv.cmp(&tv) != Ordering::Less || excluded_pre_of_same_base {
                     return false;
                 }
             } else if compare_numeric_versions(l, target_trim) != Ordering::Less {
@@ -1122,7 +1154,12 @@ develop = true
         assert!(pep_version_satisfies("<1.0.post1", "1.0.post0"));
         assert!(pep_version_satisfies("<1.0.post1.dev2", "1.0.post1.dev1"));
         assert!(!pep_version_satisfies("<1.0", "1.0.dev1"));
-        assert!(!pep_version_satisfies("<1.0rc2", "1.0rc2.dev1"));
+        assert!(pep_version_satisfies("<1.0rc2", "1.0rc2.dev1"));
+
+        // Implicit PEP 440 numeric post-release (`1.0-1` == `1.0.post1`, not `1.0.1`)
+        assert!(pep_version_satisfies("==1.0-1", "1.0.post1"));
+        assert!(!pep_version_satisfies("==1.0-1", "1.0.1"));
+        assert!(pep_version_satisfies("==1.0rc1-2", "1.0rc1.post2"));
     }
 
     #[test]

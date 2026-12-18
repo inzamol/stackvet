@@ -302,8 +302,8 @@ pub fn add_dependency_to_pyproject(content: &str, package: &str, version: &str) 
         .and_then(Item::as_str)
         .is_some_and(|b| b.to_ascii_lowercase().contains("poetry"));
 
-    let target_project =
-        has_project_deps || (has_project_table && !has_poetry_deps && !is_poetry_backend);
+    let target_project = has_project_deps
+        || (has_project_table && (!has_poetry_table || (!has_poetry_deps && !is_poetry_backend)));
 
     if target_project {
         let already_in_project = doc
@@ -561,6 +561,11 @@ fn insert_package_json_dep_surgical(
     };
 
     let root_indent = detect_indent_unit(content);
+    let eol = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let key_json = serde_json::to_string(package)?;
     let val_json = serde_json::to_string(ver_spec)?;
     let prop_kv = format!("{}: {}", key_json, val_json);
@@ -583,7 +588,7 @@ fn insert_package_json_dep_surgical(
             let child_indent = format!("{}{}", parent_indent, root_indent);
             let inner = &content[open_b + 1..close_b];
             let replacement = if inner.contains('\n') || content.contains('\n') {
-                format!("{{\n{}{}\n{}}}", child_indent, prop_kv, parent_indent)
+                format!("{{{eol}{child_indent}{prop_kv}{eol}{parent_indent}}}")
             } else {
                 format!("{{ {} }}", prop_kv)
             };
@@ -598,7 +603,7 @@ fn insert_package_json_dep_surgical(
         let child_indent = line_indent_at(content, last.key_start);
         let is_multiline = content[open_b..=close_b].contains('\n');
         let insertion = if is_multiline {
-            format!(",\n{}{}", child_indent, prop_kv)
+            format!(",{eol}{child_indent}{prop_kv}")
         } else {
             format!(", {}", prop_kv)
         };
@@ -612,17 +617,14 @@ fn insert_package_json_dep_surgical(
     // No "dependencies" object yet: insert before closing `}` of root object.
     let child_indent = format!("{}{}", root_indent, root_indent);
     let block = if content.contains('\n') {
-        format!(
-            "\"dependencies\": {{\n{}{}\n{}}}",
-            child_indent, prop_kv, root_indent
-        )
+        format!("\"dependencies\": {{{eol}{child_indent}{prop_kv}{eol}{root_indent}}}")
     } else {
         format!("\"dependencies\": {{ {} }}", prop_kv)
     };
 
     if root_entries.is_empty() {
         let replacement = if content.contains('\n') {
-            format!("{{\n{}{}\n}}", root_indent, block)
+            format!("{{{eol}{root_indent}{block}{eol}}}")
         } else {
             format!("{{ {} }}", block)
         };
@@ -635,7 +637,7 @@ fn insert_package_json_dep_surgical(
 
     let last = root_entries.last().unwrap();
     let insertion = if content.contains('\n') {
-        format!(",\n{}{}", root_indent, block)
+        format!(",{eol}{root_indent}{block}")
     } else {
         format!(", {}", block)
     };
@@ -743,11 +745,7 @@ pub fn add_dependency_to_package_json(
         }
     }
 
-    if let Some(edited) = insert_package_json_dep_surgical(content, package, ver_spec)? {
-        if serde_json::from_str::<serde_json::Value>(&edited).is_ok() {
-            return Ok(edited);
-        }
-    }
+    let surgical = insert_package_json_dep_surgical(content, package, ver_spec)?;
 
     let deps = obj
         .entry("dependencies")
@@ -758,6 +756,16 @@ pub fn add_dependency_to_package_json(
             package.to_string(),
             serde_json::Value::String(ver_spec.to_string()),
         );
+    }
+
+    if let Some(edited) = surgical {
+        if serde_json::from_str::<serde_json::Value>(&edited)
+            .ok()
+            .as_ref()
+            == Some(&val)
+        {
+            return Ok(edited);
+        }
     }
 
     let mut out = serde_json::to_string_pretty(&val)?;
@@ -899,10 +907,6 @@ pub fn remove_dependency_from_package_json(content: &str, package: &str) -> Resu
         }
     }
 
-    if surgical_ok && serde_json::from_str::<serde_json::Value>(&current).is_ok() {
-        return Ok(current);
-    }
-
     let mut removed = false;
     if let Some(deps) = val.get_mut("dependencies").and_then(|d| d.as_object_mut()) {
         if deps.remove(package).is_some() {
@@ -916,6 +920,15 @@ pub fn remove_dependency_from_package_json(content: &str, package: &str) -> Resu
         if dev_deps.remove(package).is_some() {
             removed = true;
         }
+    }
+
+    if surgical_ok
+        && serde_json::from_str::<serde_json::Value>(&current)
+            .ok()
+            .as_ref()
+            == Some(&val)
+    {
+        return Ok(current);
     }
 
     if removed {
@@ -1327,7 +1340,16 @@ fn stage_fixes(
     Ok(staged)
 }
 
-fn validate_restore_target_within_root(target: &Path, project_root: &Path) -> Result<PathBuf> {
+enum RestoreTargetStatus {
+    Present(PathBuf),
+    Missing(PathBuf),
+}
+
+fn validate_restore_target_with_missing(
+    target: &Path,
+    project_root: &Path,
+    allow_missing: bool,
+) -> Result<RestoreTargetStatus> {
     if target
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -1364,8 +1386,21 @@ fn validate_restore_target_within_root(target: &Path, project_root: &Path) -> Re
         );
     }
 
-    validate_regular_non_symlink_target(&candidate)?;
-    Ok(candidate)
+    match fs::symlink_metadata(&candidate) {
+        Ok(_) => {
+            validate_regular_non_symlink_target(&candidate)?;
+            Ok(RestoreTargetStatus::Present(candidate))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing => {
+            let file_name = candidate.file_name().ok_or_else(|| {
+                anyhow::anyhow!("Invalid rollback target path: {}", target.display())
+            })?;
+            Ok(RestoreTargetStatus::Missing(canon_parent.join(file_name)))
+        }
+        Err(e) => {
+            Err(e).with_context(|| format!("Target file does not exist: {}", candidate.display()))
+        }
+    }
 }
 
 impl RemediationEngine {
@@ -1452,7 +1487,14 @@ impl RemediationEngine {
         let staged = stage_fixes(fixes)?;
 
         let root = project_root.unwrap_or_else(|| Path::new("."));
-        let canon_root = fs::canonicalize(root).ok();
+        let canon_root =
+            if project_root.is_some() {
+                Some(fs::canonicalize(root).with_context(|| {
+                    format!("Failed to resolve project root {}", root.display())
+                })?)
+            } else {
+                fs::canonicalize(root).ok()
+            };
 
         let mut modified_targets: Vec<(PathBuf, String, String)> = Vec::new();
         let mut backups = Vec::new();
@@ -1471,24 +1513,39 @@ impl RemediationEngine {
                 has_changes,
             });
 
+            validate_regular_non_symlink_target(&path)?;
+            let canon_target = fs::canonicalize(&path)
+                .with_context(|| format!("Failed to resolve fix target {}", path.display()))?;
+            let backup_path = if project_root.is_some() {
+                let cr = canon_root
+                    .as_ref()
+                    .expect("canonical project_root checked above");
+                canon_target
+                    .strip_prefix(cr)
+                    .map(|rel| rel.to_path_buf())
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "Refusing to modify target outside project root {}: {}",
+                            cr.display(),
+                            path.display()
+                        )
+                    })?
+            } else if let Some(ref cr) = canon_root {
+                canon_target
+                    .strip_prefix(cr)
+                    .map(|rel| rel.to_path_buf())
+                    .unwrap_or_else(|_| canon_target.clone())
+            } else {
+                canon_target.clone()
+            };
+
             if has_changes {
-                let backup_path = fs::canonicalize(&path)
-                    .ok()
-                    .map(|canon_target| {
-                        if let Some(ref cr) = canon_root {
-                            if let Ok(rel) = canon_target.strip_prefix(cr) {
-                                return rel.to_path_buf();
-                            }
-                        }
-                        canon_target
-                    })
-                    .unwrap_or_else(|| path.clone());
                 backups.push(FileBackup {
                     path: backup_path,
                     original_content: orig_content.clone(),
                     installed_content: Some(new_content.clone()),
                 });
-                modified_targets.push((path, orig_content, new_content));
+                modified_targets.push((canon_target, orig_content, new_content));
             }
         }
 
@@ -1505,7 +1562,7 @@ impl RemediationEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(existing_rollbacks_dir) = validate_rollback_dir_within_root(root, false)? {
-            if let Some(existing_pending) = Self::find_pending_journal(&existing_rollbacks_dir) {
+            if let Some(existing_pending) = Self::find_pending_journal(&existing_rollbacks_dir)? {
                 anyhow::bail!(
                     "Interrupted remediation transaction found at {}. Run 'stackvet fix --rollback' before applying new fixes.",
                     existing_pending.display()
@@ -1641,7 +1698,14 @@ impl RemediationEngine {
                 pending_path.display()
             );
         }
-        sync_dir_durable(&rollbacks_dir)?;
+        if let Err(sync_err) = sync_dir_durable(&rollbacks_dir) {
+            anyhow::bail!(
+                "Edits were installed and recovery snapshot promoted to {}, but syncing {} failed ({}). Snapshot retained; run 'stackvet fix --rollback' if you wish to revert.",
+                latest_path.display(),
+                rollbacks_dir.display(),
+                sync_err
+            );
+        }
 
         Ok(RemediationReport {
             applied_count: modified_files.len(),
@@ -1650,28 +1714,49 @@ impl RemediationEngine {
         })
     }
 
-    fn find_pending_journal(rollbacks_dir: &Path) -> Option<PathBuf> {
+    fn find_pending_journal(rollbacks_dir: &Path) -> Result<Option<PathBuf>> {
         let legacy_pending = rollbacks_dir.join(LEGACY_PENDING_ROLLBACK_FILENAME);
-        if legacy_pending.is_file() {
-            return Some(legacy_pending);
+        match fs::symlink_metadata(&legacy_pending) {
+            Ok(_) => return Ok(Some(legacy_pending)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to inspect legacy pending journal {}",
+                        legacy_pending.display()
+                    )
+                });
+            }
         }
-        let entries = fs::read_dir(rollbacks_dir).ok()?;
-        let mut pending: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|de| de.path()))
-            .filter(|p| {
-                p.is_file()
-                    && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
-                        n.starts_with(PENDING_ROLLBACK_PREFIX) && n.ends_with(".json")
-                    })
-            })
-            .collect();
+        let entries = fs::read_dir(rollbacks_dir).with_context(|| {
+            format!(
+                "Failed to list rollback directory {}",
+                rollbacks_dir.display()
+            )
+        })?;
+        let mut pending = Vec::new();
+        for entry_res in entries {
+            let de = entry_res.with_context(|| {
+                format!(
+                    "Failed to read directory entry in {}",
+                    rollbacks_dir.display()
+                )
+            })?;
+            let p = de.path();
+            if p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with(PENDING_ROLLBACK_PREFIX) && n.ends_with(".json"))
+            {
+                pending.push(p);
+            }
+        }
         pending.sort();
-        pending.into_iter().next()
+        Ok(pending.into_iter().next())
     }
 
     fn resolve_active_rollback_path(project_root: &Path) -> Result<Option<PathBuf>> {
         if let Some(rollbacks_dir) = validate_rollback_dir_within_root(project_root, false)? {
-            if let Some(pending) = Self::find_pending_journal(&rollbacks_dir) {
+            if let Some(pending) = Self::find_pending_journal(&rollbacks_dir)? {
                 validate_regular_non_symlink_target(&pending)?;
                 return Ok(Some(pending));
             }
@@ -1693,6 +1778,11 @@ impl RemediationEngine {
         Self::resolve_active_rollback_path(project_root)
             .ok()
             .flatten()
+    }
+
+    /// Fallibly checks whether a rollback session or invalid rollback state exists
+    pub fn try_has_rollback_session(&self, project_root: &Path) -> Result<bool> {
+        Ok(Self::resolve_active_rollback_path(project_root)?.is_some())
     }
 
     /// Checks if a rollback session exists
@@ -1752,10 +1842,11 @@ impl RemediationEngine {
         // Validate every restore target stays strictly inside project_root and is a regular non-symlink
         let mut validated_backups = Vec::with_capacity(snapshot.backups.len());
         for backup in snapshot.backups {
-            let resolved_path = validate_restore_target_within_root(&backup.path, project_root)?;
+            let status =
+                validate_restore_target_with_missing(&backup.path, project_root, is_pending)?;
             validated_backups.push((
                 backup.path,
-                resolved_path,
+                status,
                 backup.original_content,
                 backup.installed_content,
             ));
@@ -1763,15 +1854,31 @@ impl RemediationEngine {
 
         let mut restored = Vec::new();
         let mut external_conflicts = Vec::new();
-        for (orig_backup_path, resolved_path, original_content, installed_content) in
-            validated_backups
-        {
+        for (orig_backup_path, status, original_content, installed_content) in validated_backups {
+            let resolved_path = match status {
+                RestoreTargetStatus::Missing(missing_path) => {
+                    external_conflicts.push(format!(
+                        "{} (target missing on disk during pending recovery)",
+                        missing_path.display()
+                    ));
+                    continue;
+                }
+                RestoreTargetStatus::Present(p) => p,
+            };
+
             if is_pending {
                 match (
                     fs::read_to_string(&resolved_path),
                     installed_content.as_deref(),
                 ) {
-                    (Ok(cur), _) if cur == original_content => continue,
+                    (Ok(cur), _) if cur == original_content => {
+                        if let Some(parent) =
+                            resolved_path.parent().filter(|p| !p.as_os_str().is_empty())
+                        {
+                            sync_dir_durable(parent)?;
+                        }
+                        continue;
+                    }
                     (Ok(cur), Some(expected)) if cur != expected => {
                         external_conflicts.push(format!(
                             "{} (target modified externally after transaction start)",
@@ -2495,6 +2602,114 @@ description = "legacy metadata"
         assert!(engine
             .apply_fixes_transactional(&[fix], Some(&project))
             .is_err());
+        assert!(engine.try_has_rollback_session(&project).is_err());
         assert!(engine.rollback_session(&project).is_err());
+    }
+
+    #[test]
+    fn test_add_dependency_to_pyproject_preserves_project_metadata_for_poetry_backend() {
+        let orig = r#"[build-system]
+build-backend = "poetry.core.masonry.api"
+
+[project]
+name = "my-poetry2-app"
+version = "0.4.0"
+"#;
+        let updated = add_dependency_to_pyproject(orig, "httpx", ">=0.27.0").unwrap();
+        assert!(updated.contains("name = \"my-poetry2-app\""));
+        assert!(updated.contains("version = \"0.4.0\""));
+        assert!(updated.contains("\"httpx>=0.27.0\""));
+    }
+
+    #[test]
+    fn test_package_json_crlf_and_duplicate_key_handling() {
+        let crlf_pkg = "{\r\n  \"name\": \"app\",\r\n  \"dependencies\": {\r\n    \"react\": \"^18.0.0\"\r\n  }\r\n}\r\n";
+        let added = add_dependency_to_package_json(crlf_pkg, "axios", "^1.0.0").unwrap();
+        assert!(added.contains("\"react\": \"^18.0.0\",\r\n    \"axios\": \"^1.0.0\"\r\n"));
+
+        let dup_pkg = "{\"dependencies\":{},\"dependencies\":{\"react\":\"1\"}}";
+        let updated_dup = add_dependency_to_package_json(dup_pkg, "axios", "^1.0.0").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&updated_dup).unwrap();
+        assert_eq!(parsed["dependencies"]["react"], "1");
+        assert_eq!(parsed["dependencies"]["axios"], "^1.0.0");
+
+        let dup_remove = "{\"dependencies\":{\"react\":\"1\",\"react\":\"2\"}}";
+        let removed_dup = remove_dependency_from_package_json(dup_remove, "react").unwrap();
+        let parsed_rm: serde_json::Value = serde_json::from_str(&removed_dup).unwrap();
+        assert!(parsed_rm["dependencies"].get("react").is_none());
+    }
+
+    #[test]
+    fn test_apply_rejects_out_of_root_target_before_writing() {
+        let outer = TempTestDir::new("apply_out_of_root");
+        let repo = outer.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let outside_file = outer.path().join("other.txt");
+        fs::write(&outside_file, "requests>=2.28.0\n").unwrap();
+
+        let engine = RemediationEngine::new();
+        let fix = FixAction::new("Add httpx", &outside_file, "httpx");
+        assert!(engine
+            .apply_fixes_transactional(&[fix], Some(&repo))
+            .is_err());
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "requests>=2.28.0\n"
+        );
+        assert!(!engine.has_rollback_session(&repo));
+    }
+
+    #[test]
+    fn test_pending_recovery_restores_unaffected_file_when_sibling_target_missing() {
+        let dir = TempTestDir::new("pending_missing_target");
+        let file_a = dir.path().join("requirements.txt");
+        let file_b = dir.path().join("other.txt");
+        fs::write(&file_a, "requests>=2.28.0\nhttpx\n").unwrap();
+
+        let rollbacks_dir = dir.path().join(ROLLBACK_DIR);
+        fs::create_dir_all(&rollbacks_dir).unwrap();
+        let pending = rollbacks_dir.join("pending-400-1-1.json");
+        let snapshot = RollbackSnapshot {
+            timestamp: 400,
+            backups: vec![
+                FileBackup {
+                    path: PathBuf::from("requirements.txt"),
+                    original_content: "requests>=2.28.0\n".to_string(),
+                    installed_content: Some("requests>=2.28.0\nhttpx\n".to_string()),
+                },
+                FileBackup {
+                    path: PathBuf::from("other.txt"),
+                    original_content: "flask\n".to_string(),
+                    installed_content: Some("flask\nuvicorn\n".to_string()),
+                },
+            ],
+            descriptions: vec!["Add deps".to_string()],
+            pre_diagnostics: vec![],
+            fixes: vec![],
+        };
+        fs::write(&pending, serde_json::to_string_pretty(&snapshot).unwrap()).unwrap();
+        let _ = file_b;
+
+        let engine = RemediationEngine::new();
+        let res = engine.rollback_session(dir.path());
+        assert!(res.is_err());
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), "requests>=2.28.0\n");
+        assert!(pending.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_try_has_rollback_session_propagates_symlinked_pending_journal_error() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempTestDir::new("symlinked_pending_journal");
+        let rollbacks_dir = dir.path().join(ROLLBACK_DIR);
+        fs::create_dir_all(&rollbacks_dir).unwrap();
+        let target = dir.path().join("real.json");
+        fs::write(&target, "{}").unwrap();
+        symlink(&target, rollbacks_dir.join("pending-500-1-1.json")).unwrap();
+
+        let engine = RemediationEngine::new();
+        assert!(engine.try_has_rollback_session(dir.path()).is_err());
     }
 }
